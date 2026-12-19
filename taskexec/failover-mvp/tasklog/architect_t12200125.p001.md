@@ -54,3 +54,11 @@
   - **Architect r5 re-review** (`docs/qa/t12200125.p001-r5-architect-rereview.md`): accepted BLOCK; r5 architect PASS superseded.
   - **C6**: `c89f12993fdfb592efaf5cb2ca7cc0683169431c` — recursive JSON scalar decoding + normalized secret key set + assignment scanner (multi-level backslash quotes, Bearer/Basic/Digest/Token, bare key=value) + brace-aware blank-line warning extraction; added 3 r5 regression tests (50/50 pass). `docs/qa/t12200125.p001-r6-architect.md`: **PASS (architect side)**.
   - **Action**: Committing `D7` (QA archive) and dispatching fresh visible `大法师 · Astra` for r6 independent read-only verification.
+
+## r6 Archmage Result & r7 Dispatch (`C7 = 5e6264939d77c49f0bd03913b3c0a5b6963d4b81`)
+
+- `2026-12-20 06:55 +08:00`:
+  - **Archmage QA r6** (`大法师 · Astra`, `00f0bf22-0edb-49a8-ac4b-0728826f8e93`; `docs/qa/t12200125.p001-r6-archmage.md`): **BLOCK** — B1 (prefixed multi-layer serialized JSON string leaks; standalone Bearer regression; Cookie/credentials uncovered) and B4-EXT regression (generic English `Key: value` after blank line swallowed as warning continuation, causing false switch/alert).
+  - **Architect r6 re-review** (`docs/qa/t12200125.p001-r6-architect-rereview.md`): accepted BLOCK; r6 architect PASS superseded.
+  - **C7**: `5e6264939d77c49f0bd03913b3c0a5b6963d4b81` — JSON string literal parsing in embedded scan + recursive redaction; standalone Bearer/Basic/Digest restored; Cookie/Set-Cookie keys and header-line masking; narrowed blank-line continuation heuristic; added 2 r6 regression tests (52/52 pass). `docs/qa/t12200125.p001-r7-architect.md`: **PASS (architect side)**.
+  - **Action**: Committing `D8` (QA archive) and dispatching fresh visible `大法师 · Astra` for r7 independent read-only verification.
