@@ -350,9 +350,7 @@ export function extractWarningBlocks(text: string): string[] {
   if (lastWarnIdx < 0) return [];
   let startIdx = lastWarnIdx;
   while (startIdx > 0 && isWarningLine(lines[startIdx - 1] ?? "")) startIdx -= 1;
-  const trailingContinuation = lines.length - 1 - lastWarnIdx;
-  if (trailingContinuation <= 4) return [lines.slice(startIdx).join("\n")];
-  return [];
+  return [lines.slice(startIdx).join("\n")];
 }
 
 export function outcomeText(outcome: { kind: "completed" } | { kind: "failed"; error: { message: string; code?: string } } | { kind: "canceled"; reason: string }): string {
@@ -415,28 +413,72 @@ export function classifyIdentity(
   return null;
 }
 
-export function redactSecrets(text: string): string {
-  const escapedKey = new RegExp(
-    `\\\\"(${SECRET_KEY})\\\\"\\s*:\\s*\\\\"(?:\\\\.|[^"\\\\])*\\\\"`,
+const SECRET_KEY_EXACT = new RegExp(`^(?:${SECRET_KEY})$`, "i");
+const REDACT_JSON_DEPTH_LIMIT = 6;
+
+function tryParseJsonContainer(text: string): unknown {
+  const trimmed = text.trim();
+  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === "object" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function redactInlineText(text: string): string {
+  // Regex sources are built from plain strings so JS does not interpret \s / \\ escapes.
+  const BS = "\\\\*";
+  const QUOTE = "[\"']";
+  const prefix = `(?<![A-Za-z0-9_])(?:${BS}${QUOTE})?(?<key>${SECRET_KEY})(?![A-Za-z0-9_])(?:${BS}${QUOTE})?\\s*[:=]\\s*`;
+  const assignmentQuoted = new RegExp(
+    `(?<prefix>${prefix})(?<delim>${BS}${QUOTE})(?<val>[\\s\\S]*?)\\k<delim>`,
     "gi",
   );
-  const quotedKey = new RegExp(
-    `(["'])(${SECRET_KEY})\\1\\s*:\\s*(["'])(?:\\\\.|(?!\\3)[^\\\\])*\\3`,
-    "gi",
-  );
-  const bareKey = new RegExp(
-    `\\b(${SECRET_KEY})\\b\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\s"',}\\]]+)`,
+  const assignmentBare = new RegExp(
+    `(?<prefix>${prefix})(?<val>Bearer\\s+\\[redacted\\]|\\[redacted\\]|(?:Bearer\\s+)?[^\\s"',}\\]]+)`,
     "gi",
   );
   return text
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
-    .replace(escapedKey, (_match, key: string) => `\\"${key}\\": \\"[redacted]\\"`)
-    .replace(quotedKey, (_match, quote: string, key: string, valueQuote: string) => (
-      `${quote}${key}${quote}: ${valueQuote}[redacted]${valueQuote}`
-    ))
-    .replace(/\b((?:authorization\s*:\s*)?bearer)\s+[^\s"'\\,}\]]+/gi, "$1 [redacted]")
-    .replace(bareKey, "$1=[redacted]")
+    .replace(assignmentQuoted, (_match, ...args: unknown[]) => {
+      const groups = args[args.length - 1] as { prefix: string; delim: string };
+      return `${groups.prefix}${groups.delim}[redacted]${groups.delim}`;
+    })
+    .replace(assignmentBare, (_match, ...args: unknown[]) => {
+      const groups = args[args.length - 1] as { prefix: string; val: string };
+      if (groups.val === "[redacted]" || groups.val === "Bearer [redacted]") return _match;
+      return `${groups.prefix}${groups.val.startsWith("Bearer ") ? "Bearer " : ""}[redacted]`;
+    })
+    .replace(/\bBearer\s+(?!\[redacted\])[^\s"'\\,}\]]+/gi, "Bearer [redacted]")
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted-token]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted-token]")
     .replace(/\bAIza[0-9A-Za-z_-]{10,}/g, "[redacted-token]");
+}
+
+function redactValue(value: unknown, depth: number): unknown {
+  if (depth > REDACT_JSON_DEPTH_LIMIT) return "[redacted]";
+  if (typeof value === "string") {
+    const nested = tryParseJsonContainer(value);
+    if (nested !== undefined) return redactValue(nested, depth + 1);
+    return redactInlineText(value);
+  }
+  if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = SECRET_KEY_EXACT.test(key) ? "[redacted]" : redactValue(item, depth + 1);
+    }
+    return out;
+  }
+  return value;
+}
+
+export function redactSecrets(text: string): string {
+  const parsed = tryParseJsonContainer(text);
+  if (parsed !== undefined) {
+    return redactInlineText(JSON.stringify(redactValue(parsed, 0)));
+  }
+  return redactInlineText(text);
 }

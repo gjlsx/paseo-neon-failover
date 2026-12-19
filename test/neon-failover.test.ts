@@ -1422,3 +1422,75 @@ function emptyLike(): FailoverState {
     recentAlerts: {},
   };
 }
+
+describe("r3 regressions", () => {
+  test("redacts nested escaped json and bare key=value secrets", () => {
+    const wrap = (raw: string) => JSON.stringify({ raw });
+    const samples = [
+      wrap('{"access_token":\n"R3_ACCESS_X"}'),
+      wrap(wrap(JSON.stringify({ refresh_token: "R3_REFRESH_X" }))),
+      "refresh_token=sR3_BARE_X",
+      "access_token=abcSecret",
+      "{\"code\":\"E42\",\"msg\":\"ok\"}",
+    ];
+    const redacted = samples.map((sample) => redactSecrets(sample));
+    assert.equal(redacted.some((text) => text.includes("R3_ACCESS_X")), false);
+    assert.equal(redacted.some((text) => text.includes("R3_REFRESH_X")), false);
+    assert.equal(redacted.some((text) => text.includes("sR3_BARE_X")), false);
+    assert.equal(redacted.some((text) => text.includes("abcSecret")), false);
+    assert.equal(redacted[4], "{\"code\":\"E42\",\"msg\":\"ok\"}");
+    assert.equal(redactSecrets("Authorization: Bearer abc123"), "Authorization: Bearer [redacted]");
+  });
+
+  test("nested escaped json leaks nothing through notification or state", async () => {
+    const wrap = (raw: string) => JSON.stringify({ raw });
+    const samples = [
+      wrap('{"access_token":\n"R3_ACCESS_X"}'),
+      wrap(wrap(JSON.stringify({ refresh_token: "R3_REFRESH_X" }))),
+      "refresh_token=sR3_BARE_X",
+    ];
+    const harness = await openHarness();
+    for (let index = 0; index < samples.length; index += 1) {
+      await harness.engine.handleTurn(turn(
+        architect(`nested-${index + 1}`),
+        { kind: "failed", error: { message: samples[index] ?? "" } },
+        `turn-${index + 1}`,
+      ), harness.client);
+    }
+    const stateText = await readFile(harness.statePath, "utf8");
+    const blob = dumped(harness, stateText);
+    assert.equal(blob.includes("R3_ACCESS_X"), false);
+    assert.equal(blob.includes("R3_REFRESH_X"), false);
+    assert.equal(blob.includes("sR3_BARE_X"), false);
+    assert.equal(harness.notes.length, 3);
+    assert.equal(beeps(harness).length, 3);
+  });
+
+  test("warnings with more than four continuation lines are extracted", async () => {
+    const longLocation = "正文\n⚠ FAILED_PRECONDITION (code 400):\nline 1\nline 2\nline 3\nline 4\nline 5\nUser location is not supported";
+    const location = await openHarness();
+    location.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: longLocation }];
+    await location.engine.handleTurn(turn(architect("long-loc"), { kind: "completed" }, "turn-1"), location.client);
+    assert.equal(aswapCalls(location).length, 0);
+    assert.equal(location.notes[0]?.title, "架构师地区限制");
+    assertBeep(beeps(location)[0]);
+
+    const longQuota = "正文\n⚠ RESOURCE_EXHAUSTED\ncode: 429\nservice: API\nstatus: blocked\nrequest: 42\nResets in 1h";
+    const quota = await openHarness();
+    quota.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: longQuota }];
+    await quota.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-1"), quota.client);
+    assert.equal(aswapCalls(quota, "switch").length, 1);
+    assert.equal(quota.agents.reloadCalls, 1);
+    assert.equal(quota.agents.sends.length, 1);
+    assert.equal(beeps(quota).length, 0);
+
+    quota.now = T0 + 5000;
+    quota.agents.timeline = [{ turnId: "turn-2", itemType: "assistant_message", text: longQuota.replace(/\n/g, "\r\n") }];
+    await quota.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-2"), quota.client);
+    assert.equal(aswapCalls(quota, "switch").length, 1);
+    const cooled = await readState(quota);
+    assert.ok(cooled.slots["1"]);
+    assert.ok(cooled.slots["2"]);
+    assertBeep(beeps(quota)[0]);
+  });
+});
