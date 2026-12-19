@@ -46,3 +46,11 @@
   - **Architect r4 re-review** (`docs/qa/t12200125.p001-r4-architect-rereview.md`): accepted BLOCK; r4 architect PASS superseded.
   - **C5**: `2a46246e4ff979e516efd09cbadeefe1c2f66cbb` — embedded JSON container scanner + recursive redaction, escaped newline/quote handling, removed 8000-char match slice; added 2 r4 regression tests (47/47 pass). `docs/qa/t12200125.p001-r5-architect.md`: **PASS (architect side)**.
   - **Action**: Committing `D6` (QA archive) and dispatching fresh visible `大法师 · Astra` for r5 independent read-only verification.
+
+## r5 Archmage Result & r6 Dispatch (`C6 = c89f12993fdfb592efaf5cb2ca7cc0683169431c`)
+
+- `2026-12-20 06:30 +08:00`:
+  - **Archmage QA r5** (`大法师 · Astra`, `7190a9e5-0f19-4787-ad5e-18bc95e34512`; `docs/qa/t12200125.p001-r5-archmage.md`): **BLOCK** — B1 (double-serialized JSON string leaks; camelCase/client_secret keys, Bearer quoted value, Basic auth uncovered) and B4-EXT (formatted blank line inside JSON warning block dropped by `lastParagraph`). 8000-char truncation fixed; other regressions PASS.
+  - **Architect r5 re-review** (`docs/qa/t12200125.p001-r5-architect-rereview.md`): accepted BLOCK; r5 architect PASS superseded.
+  - **C6**: `c89f12993fdfb592efaf5cb2ca7cc0683169431c` — recursive JSON scalar decoding + normalized secret key set + assignment scanner (multi-level backslash quotes, Bearer/Basic/Digest/Token, bare key=value) + brace-aware blank-line warning extraction; added 3 r5 regression tests (50/50 pass). `docs/qa/t12200125.p001-r6-architect.md`: **PASS (architect side)**.
+  - **Action**: Committing `D7` (QA archive) and dispatching fresh visible `大法师 · Astra` for r6 independent read-only verification.
