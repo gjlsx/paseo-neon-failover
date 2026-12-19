@@ -12,7 +12,7 @@ const ACTIONS = [
 const IDENTITY_HEAD_CHARS = 240;
 const MAX_RULES = 100;
 const MAX_PATTERN_LENGTH = 1000;
-const SECRET_KEY = "access_token|refresh_token|id_token|api_key|apikey|password|secret|authorization|token|credential|credentials";
+const SECRET_KEY = "access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|client[_-]?secret|secret[_-]?key|password|secret|authorization|token|credential|credentials|auth";
 
 export const DEFAULT_CONTINUE_PROMPT = "已自动切换至备用账号（槽位 {{slot}}）并原地重载会话，请先核对当前上下文与工作树状态，勿重复派工或重复提交，然后继续完成未尽步骤。";
 
@@ -316,29 +316,28 @@ function isWarningLine(line: string): boolean {
   return line.trim().startsWith(WARNING_MARK);
 }
 
-function lastParagraph(text: string): string {
-  const parts = text.replace(/\r\n/g, "\n").split(/\n\s*\n/);
-  for (let index = parts.length - 1; index >= 0; index -= 1) {
-    const part = parts[index]?.trim() ?? "";
-    if (part) return part;
-  }
-  return "";
+function looksLikeWarningContinuation(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith(WARNING_MARK)) return true;
+  if (/^[}\]],?$/.test(trimmed)) return true;
+  if (/^["'][^"']+["']\s*:/.test(trimmed)) return true;
+  if (/^[A-Za-z_][A-Za-z0-9_ .-]*\s*:\s*\S+/.test(trimmed)) return true;
+  if (/^(?:Resets in|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|DEADLINE_EXCEEDED)\b/i.test(trimmed)) return true;
+  return false;
 }
 
 /**
- * Keep a warning that opens the message or the last paragraph, including a short
- * single-newline tail. A ⚠ cited inside a normal reply stays out.
+ * Keep a warning that opens the message or ends it, including multi-line
+ * continuations and blank lines inside formatted error containers such as JSON.
+ * A ⚠ cited inside a normal reply, or a normal paragraph after a warning block,
+ * stays out.
  */
 export function extractWarningBlocks(text: string): string[] {
   const trimmed = text.trim();
   if (!trimmed) return [];
   if (trimmed.startsWith(WARNING_MARK)) return [trimmed];
-  const last = lastParagraph(trimmed);
-  if (!last) return [];
-  const lines = last.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
-  const first = lines[0];
-  if (!first) return [];
-  if (isWarningLine(first)) return [last];
+  const lines = trimmed.replace(/\r\n/g, "\n").split("\n");
   let lastWarnIdx = -1;
   for (let index = lines.length - 1; index >= 0; index -= 1) {
     if (isWarningLine(lines[index] ?? "")) {
@@ -349,9 +348,50 @@ export function extractWarningBlocks(text: string): string[] {
   if (lastWarnIdx < 0) return [];
   let startIdx = lastWarnIdx;
   while (startIdx > 0 && isWarningLine(lines[startIdx - 1] ?? "")) startIdx -= 1;
-  return [lines.slice(startIdx).join("\n")];
-}
 
+  const picked: string[] = [];
+  let braceDepth = 0;
+  let inString = false;
+  let escaped = false;
+  let index = startIdx;
+  while (index < lines.length) {
+    const rawLine = lines[index] ?? "";
+    const line = rawLine.trim();
+    if (line === "") {
+      if (braceDepth > 0) {
+        picked.push("");
+        index += 1;
+        continue;
+      }
+      let next = index + 1;
+      while (next < lines.length && (lines[next] ?? "").trim() === "") next += 1;
+      if (next >= lines.length) break;
+      if (looksLikeWarningContinuation(lines[next] ?? "")) {
+        picked.push("");
+        index += 1;
+        continue;
+      }
+      return [];
+    }
+    picked.push(line);
+    for (const ch of rawLine) {
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === "\"") inString = false;
+      } else if (ch === "\"") {
+        inString = true;
+      } else if (ch === "{" || ch === "[") {
+        braceDepth += 1;
+      } else if (ch === "}" || ch === "]") {
+        braceDepth = Math.max(0, braceDepth - 1);
+      }
+    }
+    index += 1;
+  }
+  const block = picked.join("\n").trim();
+  return block ? [block] : [];
+}
 export function outcomeText(outcome: { kind: "completed" } | { kind: "failed"; error: { message: string; code?: string } } | { kind: "canceled"; reason: string }): string {
   if (outcome.kind === "failed") return [outcome.error.code, outcome.error.message].filter(Boolean).join(": ");
   if (outcome.kind === "canceled") return outcome.reason;
@@ -412,17 +452,38 @@ export function classifyIdentity(
   return null;
 }
 
-const SECRET_KEY_EXACT = new RegExp(`^(?:${SECRET_KEY})$`, "i");
+const SECRET_KEY_SET = new Set([
+  "accesstoken",
+  "refreshtoken",
+  "idtoken",
+  "apikey",
+  "password",
+  "secret",
+  "clientsecret",
+  "secretkey",
+  "authorization",
+  "token",
+  "credential",
+  "credentials",
+  "auth",
+  "cookie",
+  "setcookie",
+]);
 const REDACT_JSON_DEPTH_LIMIT = 6;
 
-function tryParseJsonContainer(text: string): unknown {
+function isSecretKey(key: string): boolean {
+  return SECRET_KEY_SET.has(key.toLowerCase().replace(/[-_\s]/g, ""));
+}
+
+function tryParseJsonValue(text: string): { ok: boolean; value?: unknown } {
   const trimmed = text.trim();
-  if (!trimmed || (trimmed[0] !== "{" && trimmed[0] !== "[")) return undefined;
+  if (!trimmed) return { ok: false };
+  const first = trimmed[0];
+  if (first !== "{" && first !== "[" && first !== "\"") return { ok: false };
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    return parsed !== null && typeof parsed === "object" ? parsed : undefined;
+    return { ok: true, value: JSON.parse(trimmed) as unknown };
   } catch {
-    return undefined;
+    return { ok: false };
   }
 }
 
@@ -455,32 +516,96 @@ function findJsonContainerEnd(text: string, start: number): number {
   return -1;
 }
 
+const ASSIGN_KEY_RE = new RegExp(
+  `(?<![A-Za-z0-9_])(?:${SECRET_KEY})(?![A-Za-z0-9_])(?:\\\\*["']?)\\s*(?:\\\\[nrt]|\\s)*[:=](?:\\\\[nrt]|\\s)*`,
+  "gi",
+);
+
+function redactAssignmentValue(text: string, start: number): { replacement: string; nextIndex: number } {
+  let p = start;
+  let schemeText = "";
+  const scheme = /^(Bearer|Basic|Digest|Token)\s+/i.exec(text.slice(p));
+  if (scheme) {
+    schemeText = scheme[0];
+    p += scheme[0].length;
+  }
+  if (p >= text.length) {
+    return { replacement: `${schemeText}[redacted]`, nextIndex: p };
+  }
+  let backslashes = 0;
+  while (text[p + backslashes] === "\\") backslashes += 1;
+  const quote = text[p + backslashes];
+  if (quote === "\"" || quote === "'") {
+    const openEnd = p + backslashes + 1;
+    let closeQuote = -1;
+    for (let index = openEnd; index < text.length; index += 1) {
+      if (text[index] !== quote) continue;
+      let count = 0;
+      let back = index - 1;
+      while (back >= openEnd && text[back] === "\\") {
+        count += 1;
+        back -= 1;
+      }
+      if (count === backslashes) {
+        closeQuote = index;
+        break;
+      }
+    }
+    if (closeQuote < 0) {
+      return { replacement: `${schemeText}[redacted]`, nextIndex: text.length };
+    }
+    const contentStart = openEnd;
+    const contentEnd = closeQuote - backslashes;
+    const content = text.slice(contentStart, Math.max(contentStart, contentEnd));
+    const original = text.slice(p, closeQuote + 1);
+    if (content === "[redacted]") {
+      return { replacement: `${text.slice(start, p)}${original}`, nextIndex: closeQuote + 1 };
+    }
+    const opening = text.slice(p, openEnd);
+    const closing = text.slice(Math.max(openEnd, closeQuote - backslashes), closeQuote + 1);
+    return {
+      replacement: `${text.slice(start, p)}${opening}[redacted]${closing}`,
+      nextIndex: closeQuote + 1,
+    };
+  }
+  let end = p;
+  while (end < text.length) {
+    const ch = text[end] ?? "";
+    if (/[\s"',}\]]/.test(ch)) break;
+    end += 1;
+  }
+  if (end === p) end = p + 1;
+  const token = text.slice(p, end);
+  if (token.startsWith("[redacted]")) {
+    return { replacement: text.slice(start, end), nextIndex: end };
+  }
+  return {
+    replacement: `${text.slice(start, p)}[redacted]`,
+    nextIndex: end,
+  };
+}
+
+function redactAssignments(text: string): string {
+  let out = "";
+  let cursor = 0;
+  ASSIGN_KEY_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = ASSIGN_KEY_RE.exec(text)) !== null) {
+    const valueStart = match.index + match[0].length;
+    if (valueStart < cursor) continue;
+    out += text.slice(cursor, valueStart);
+    const result = redactAssignmentValue(text, valueStart);
+    out += result.replacement;
+    cursor = result.nextIndex;
+    ASSIGN_KEY_RE.lastIndex = Math.max(cursor, valueStart + 1);
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
 function redactInlineText(text: string): string {
-  // Regex sources are built from plain strings so JS does not interpret \s / \\ escapes.
-  const BS = "\\\\*";
-  const QUOTE = "[\"']";
-  const gap = "(?:\\\\[nrt]|\\s)*";
-  const prefix = `(?<![A-Za-z0-9_])(?:${BS}${QUOTE})?(?<key>${SECRET_KEY})(?![A-Za-z0-9_])(?:${BS}${QUOTE})?\\s*[:=]${gap}`;
-  const assignmentQuoted = new RegExp(
-    `(?<prefix>${prefix})(?<delim>${BS}${QUOTE})(?<val>(?:\\\\.|(?!\\k<delim>)[\\s\\S])*?)\\k<delim>`,
-    "gi",
-  );
-  const assignmentBare = new RegExp(
-    `(?<prefix>${prefix})(?<val>Bearer\\s+\\[redacted\\]|\\[redacted\\]|(?:Bearer\\s+)?[^\\s"',}\\]]+)`,
-    "gi",
-  );
-  return text
+  return redactAssignments(text)
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
-    .replace(assignmentQuoted, (_match, ...args: unknown[]) => {
-      const groups = args[args.length - 1] as { prefix: string; delim: string };
-      return `${groups.prefix}${groups.delim}[redacted]${groups.delim}`;
-    })
-    .replace(assignmentBare, (_match, ...args: unknown[]) => {
-      const groups = args[args.length - 1] as { prefix: string; val: string };
-      if (groups.val === "[redacted]" || groups.val === "Bearer [redacted]") return _match;
-      return `${groups.prefix}${groups.val.startsWith("Bearer ") ? "Bearer " : ""}[redacted]`;
-    })
-    .replace(/\bBearer\s+(?!\[redacted\])[^\s"'\\,}\]]+/gi, "Bearer [redacted]")
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted-token]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted-token]")
     .replace(/\bAIza[0-9A-Za-z_-]{10,}/g, "[redacted-token]");
@@ -495,7 +620,7 @@ function redactValue(value: unknown, depth: number): unknown {
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = SECRET_KEY_EXACT.test(key) ? "[redacted]" : redactValue(item, depth + 1);
+      out[key] = isSecretKey(key) ? "[redacted]" : redactValue(item, depth + 1);
     }
     return out;
   }
@@ -503,7 +628,7 @@ function redactValue(value: unknown, depth: number): unknown {
 }
 
 function redactEmbeddedJson(text: string, depth: number): string {
-  if (depth > REDACT_JSON_DEPTH_LIMIT) return text;
+  if (depth > REDACT_JSON_DEPTH_LIMIT) return redactInlineText(text);
   let out = "";
   let index = 0;
   while (index < text.length) {
@@ -539,9 +664,17 @@ function redactEmbeddedJson(text: string, depth: number): string {
 }
 
 function redactText(text: string, depth: number): string {
-  const parsed = tryParseJsonContainer(text);
-  if (parsed !== undefined) {
-    return JSON.stringify(redactValue(parsed, depth + 1));
+  if (depth > REDACT_JSON_DEPTH_LIMIT) return redactInlineText(text);
+  const parsed = tryParseJsonValue(text);
+  if (parsed.ok) {
+    const value = parsed.value;
+    if (typeof value === "string") {
+      return JSON.stringify(redactText(value, depth + 1));
+    }
+    if (value !== null && typeof value === "object") {
+      return JSON.stringify(redactValue(value, depth + 1));
+    }
+    return text.trim();
   }
   const embedded = redactEmbeddedJson(text, depth);
   return redactInlineText(embedded);

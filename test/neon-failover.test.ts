@@ -1569,3 +1569,78 @@ describe("r4 regressions", () => {
     assert.match(repeat.notes.at(-1)?.body ?? "", /最早恢复/);
   });
 });
+
+describe("r5 regressions", () => {
+  test("redacts double-serialized json strings, camelCase keys, and auth schemes", () => {
+    const double = JSON.stringify(JSON.stringify({ code: "E42", password: "x\"R5_TAIL" }));
+    const redacted = redactSecrets(double);
+    assert.equal(redacted.includes("R5_TAIL"), false);
+    assert.equal(redacted.includes("E42"), true);
+    assert.equal(redactSecrets(JSON.stringify(JSON.stringify("{\"access_token\":\n\"R5_TOK\"}"))).includes("R5_TOK"), false);
+    const camel = redactSecrets(JSON.stringify({ accessToken: "R5_VALUE", refreshToken: "R5_TOK", client_secret: "R5_HEAD" }));
+    assert.equal(camel.includes("R5_VALUE"), false);
+    assert.equal(camel.includes("R5_TOK"), false);
+    assert.equal(camel.includes("R5_HEAD"), false);
+    assert.equal(redactSecrets("Authorization: Bearer \"R5_VALUE\"").includes("R5_VALUE"), false);
+    assert.equal(redactSecrets("Authorization: Basic X0Rlc3RfQ3JlZA==").includes("X0Rlc3RfQ3JlZA=="), false);
+  });
+
+  test("double-serialized secrets do not leak through engine notifications", async () => {
+    const double = JSON.stringify(JSON.stringify({ code: "E42", password: "x\"R5_TAIL" }));
+    const harness = await openHarness();
+    await harness.engine.handleTurn(turn(
+      architect("r5-leak-1"),
+      { kind: "failed", error: { code: "ERR", message: double } },
+      "turn-1",
+    ), harness.client);
+    harness.agents.timeline = [{
+      turnId: "turn-2",
+      itemType: "assistant_message",
+      text: `正文\n⚠ ${double}`,
+    }];
+    await harness.engine.handleTurn(turn(
+      architect("r5-leak-2"),
+      { kind: "completed" },
+      "turn-2",
+    ), harness.client);
+    const stateText = await readFile(harness.statePath, "utf8");
+    const blob = dumped(harness, stateText);
+    assert.equal(blob.includes("R5_TAIL"), false);
+    assert.equal(harness.notes.length, 2);
+  });
+
+  test("multiline warning containing a formatted blank line is extracted", async () => {
+    const jsonQuota = ["正文", "⚠ {", "", "\"code\":\"RESOURCE_EXHAUSTED\"", "}"].join("\n");
+    const quota = await openHarness();
+    quota.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: jsonQuota }];
+    await quota.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-1"), quota.client);
+    assert.equal(aswapCalls(quota, "switch").length, 1);
+    assert.equal(quota.agents.reloadCalls, 1);
+    assert.equal(quota.agents.sends.length, 1);
+    assert.equal(beeps(quota).length, 0);
+
+    const jsonLocation = ["正文", "⚠ {", "", "\"code\":\"FAILED_PRECONDITION\"", "}"].join("\n");
+    const location = await openHarness();
+    location.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: jsonLocation.replace(/\n/g, "\r\n") }];
+    await location.engine.handleTurn(turn(architect("r5-loc"), { kind: "completed" }, "turn-1"), location.client);
+    assert.equal(aswapCalls(location).length, 0);
+    assert.equal(location.notes[0]?.title, "架构师地区限制");
+    assertBeep(beeps(location)[0]);
+
+    const longFiller = ("x".repeat(79) + "\n").repeat(100);
+    const longJsonQuota = `正文\n⚠ {\n\n"code":"RESOURCE_EXHAUSTED"\n${longFiller}}`;
+    const repeat = await openHarness();
+    const shortQuota = "正文\n⚠ RESOURCE_EXHAUSTED\nResets in 1h";
+    repeat.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: shortQuota }];
+    await repeat.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-1"), repeat.client);
+    assert.equal(aswapCalls(repeat, "switch").length, 1);
+    repeat.now = T0 + 5000;
+    repeat.agents.timeline = [{ turnId: "turn-2", itemType: "assistant_message", text: longJsonQuota }];
+    await repeat.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-2"), repeat.client);
+    assert.equal(aswapCalls(repeat, "switch").length, 1);
+    const cooled = await readState(repeat);
+    assert.ok(cooled.slots["1"]);
+    assert.ok(cooled.slots["2"]);
+    assertBeep(beeps(repeat)[0]);
+  });
+});
