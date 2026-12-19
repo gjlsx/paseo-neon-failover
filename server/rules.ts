@@ -257,12 +257,11 @@ export function compileRules(rules: FailoverRule[], logger: Logger): CompiledRul
 }
 
 export function matchRule(rules: CompiledRule[], sourceKind: SourceKind, text: string): CompiledRule | null {
-  const sample = text.slice(0, 8000);
   for (const rule of rules) {
     if (!rule.match.sourceKinds.includes(sourceKind)) continue;
     if (rule.any.length === 0 && rule.all.length === 0) continue;
-    const anyOk = rule.any.length === 0 || rule.any.some((pattern) => pattern.test(sample));
-    const allOk = rule.all.every((pattern) => pattern.test(sample));
+    const anyOk = rule.any.length === 0 || rule.any.some((pattern) => pattern.test(text));
+    const allOk = rule.all.every((pattern) => pattern.test(text));
     if (anyOk && allOk) return rule;
   }
   return null;
@@ -427,13 +426,43 @@ function tryParseJsonContainer(text: string): unknown {
   }
 }
 
+function findJsonContainerEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index += 1) {
+    const ch = text[index];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === "\"") {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth += 1;
+    } else if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth === 0) return index;
+      if (depth < 0) return -1;
+    }
+  }
+  return -1;
+}
+
 function redactInlineText(text: string): string {
   // Regex sources are built from plain strings so JS does not interpret \s / \\ escapes.
   const BS = "\\\\*";
   const QUOTE = "[\"']";
-  const prefix = `(?<![A-Za-z0-9_])(?:${BS}${QUOTE})?(?<key>${SECRET_KEY})(?![A-Za-z0-9_])(?:${BS}${QUOTE})?\\s*[:=]\\s*`;
+  const gap = "(?:\\\\[nrt]|\\s)*";
+  const prefix = `(?<![A-Za-z0-9_])(?:${BS}${QUOTE})?(?<key>${SECRET_KEY})(?![A-Za-z0-9_])(?:${BS}${QUOTE})?\\s*[:=]${gap}`;
   const assignmentQuoted = new RegExp(
-    `(?<prefix>${prefix})(?<delim>${BS}${QUOTE})(?<val>[\\s\\S]*?)\\k<delim>`,
+    `(?<prefix>${prefix})(?<delim>${BS}${QUOTE})(?<val>(?:\\\\.|(?!\\k<delim>)[\\s\\S])*?)\\k<delim>`,
     "gi",
   );
   const assignmentBare = new RegExp(
@@ -460,9 +489,7 @@ function redactInlineText(text: string): string {
 function redactValue(value: unknown, depth: number): unknown {
   if (depth > REDACT_JSON_DEPTH_LIMIT) return "[redacted]";
   if (typeof value === "string") {
-    const nested = tryParseJsonContainer(value);
-    if (nested !== undefined) return redactValue(nested, depth + 1);
-    return redactInlineText(value);
+    return redactText(value, depth + 1);
   }
   if (Array.isArray(value)) return value.map((item) => redactValue(item, depth + 1));
   if (value !== null && typeof value === "object") {
@@ -475,10 +502,51 @@ function redactValue(value: unknown, depth: number): unknown {
   return value;
 }
 
-export function redactSecrets(text: string): string {
+function redactEmbeddedJson(text: string, depth: number): string {
+  if (depth > REDACT_JSON_DEPTH_LIMIT) return text;
+  let out = "";
+  let index = 0;
+  while (index < text.length) {
+    const ch = text[index];
+    if (ch !== "{" && ch !== "[") {
+      out += ch;
+      index += 1;
+      continue;
+    }
+    const end = findJsonContainerEnd(text, index);
+    if (end < 0) {
+      out += ch;
+      index += 1;
+      continue;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text.slice(index, end + 1));
+    } catch {
+      out += ch;
+      index += 1;
+      continue;
+    }
+    if (parsed === null || typeof parsed !== "object") {
+      out += ch;
+      index += 1;
+      continue;
+    }
+    out += JSON.stringify(redactValue(parsed, depth + 1));
+    index = end + 1;
+  }
+  return out;
+}
+
+function redactText(text: string, depth: number): string {
   const parsed = tryParseJsonContainer(text);
   if (parsed !== undefined) {
-    return redactInlineText(JSON.stringify(redactValue(parsed, 0)));
+    return JSON.stringify(redactValue(parsed, depth + 1));
   }
-  return redactInlineText(text);
+  const embedded = redactEmbeddedJson(text, depth);
+  return redactInlineText(embedded);
+}
+
+export function redactSecrets(text: string): string {
+  return redactText(text, 0);
 }

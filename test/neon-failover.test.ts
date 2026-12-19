@@ -1494,3 +1494,78 @@ describe("r3 regressions", () => {
     assertBeep(beeps(quota)[0]);
   });
 });
+
+describe("r4 regressions", () => {
+  test("redacts nested json when prefixed with error code or warning text", async () => {
+    const wrap = (raw: string) => JSON.stringify({ raw });
+    const nested = wrap('{"access_token":\n"R3_ACCESS_X"}');
+    const double = wrap(wrap(JSON.stringify({ refresh_token: "R3_REFRESH_X" })));
+    assert.equal(redactSecrets(`E42: ${nested}`).includes("R3_ACCESS_X"), false);
+    assert.equal(redactSecrets(`E42: ${JSON.stringify({ password: "foo\"R4_SUFFIX" })}`).includes("R4_SUFFIX"), false);
+    assert.equal(redactSecrets(`正文\n⚠ ${nested}`).includes("R3_ACCESS_X"), false);
+
+    const harness = await openHarness();
+    await harness.engine.handleTurn(turn(
+      architect("mixed-1"),
+      { kind: "failed", error: { code: "E42", message: nested } },
+      "turn-1",
+    ), harness.client);
+    await harness.engine.handleTurn(turn(
+      architect("mixed-2"),
+      { kind: "failed", error: { code: "E42", message: double } },
+      "turn-2",
+    ), harness.client);
+    harness.agents.timeline = [{
+      turnId: "turn-3",
+      itemType: "assistant_message",
+      text: `正文\n⚠ ${nested}`,
+    }];
+    await harness.engine.handleTurn(turn(
+      architect("mixed-3"),
+      { kind: "completed" },
+      "turn-3",
+    ), harness.client);
+    const stateText = await readFile(harness.statePath, "utf8");
+    const blob = dumped(harness, stateText);
+    assert.equal(blob.includes("R3_ACCESS_X"), false);
+    assert.equal(blob.includes("R3_REFRESH_X"), false);
+    assert.equal(harness.notes.length, 3);
+    assert.equal(beeps(harness).length, 3);
+  });
+
+  test("long warning keywords beyond the old 8000 char boundary still match rules", async () => {
+    const filler = ("x".repeat(79) + "\n").repeat(100);
+    const longQuota = `正文\n⚠ error\n${filler}RESOURCE_EXHAUSTED`;
+    const quota = await openHarness();
+    quota.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: longQuota }];
+    await quota.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-1"), quota.client);
+    assert.equal(aswapCalls(quota, "switch").length, 1);
+    assert.equal(quota.agents.reloadCalls, 1);
+    assert.equal(quota.agents.sends.length, 1);
+    assert.equal(beeps(quota).length, 0);
+
+    const longLocation = `正文\n⚠ error\n${filler}User location is not supported`;
+    const location = await openHarness();
+    location.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: longLocation }];
+    await location.engine.handleTurn(turn(architect("long-loc-8k"), { kind: "completed" }, "turn-1"), location.client);
+    assert.equal(aswapCalls(location).length, 0);
+    assert.equal(location.notes[0]?.title, "架构师地区限制");
+    assertBeep(beeps(location)[0]);
+
+    const shortQuota = "正文\n⚠ RESOURCE_EXHAUSTED\nResets in 1h";
+    const repeat = await openHarness();
+    repeat.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: shortQuota }];
+    await repeat.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-1"), repeat.client);
+    assert.equal(aswapCalls(repeat, "switch").length, 1);
+    repeat.now = T0 + 5000;
+    repeat.agents.timeline = [{ turnId: "turn-2", itemType: "assistant_message", text: longQuota }];
+    await repeat.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-2"), repeat.client);
+    assert.equal(aswapCalls(repeat, "switch").length, 1);
+    const cooled = await readState(repeat);
+    assert.ok(cooled.slots["1"]);
+    assert.ok(cooled.slots["2"]);
+    assertBeep(beeps(repeat)[0]);
+    assert.equal(repeat.notes.at(-1)?.title, "架构师账号限额");
+    assert.match(repeat.notes.at(-1)?.body ?? "", /最早恢复/);
+  });
+});
