@@ -320,9 +320,8 @@ function looksLikeWarningContinuation(line: string): boolean {
   const trimmed = line.trim();
   if (!trimmed) return true;
   if (trimmed.startsWith(WARNING_MARK)) return true;
-  if (/^[}\]],?$/.test(trimmed)) return true;
-  if (/^(?:code|status|service|request|details?|error|message|reason|retry|reset)\s*:/i.test(trimmed)) return true;
-  if (/^(?:Resets in|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|DEADLINE_EXCEEDED)\b/i.test(trimmed)) return true;
+  if (/^(?:Resets in)\b/i.test(trimmed)) return true;
+  if (/^(?:FAILED_PRECONDITION|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|DEADLINE_EXCEEDED)\b/.test(trimmed)) return true;
   return false;
 }
 
@@ -468,7 +467,7 @@ const SECRET_KEY_SET = new Set([
   "cookie",
   "setcookie",
 ]);
-const REDACT_JSON_DEPTH_LIMIT = 6;
+const REDACT_JSON_DEPTH_LIMIT = 10;
 
 function isSecretKey(key: string): boolean {
   return SECRET_KEY_SET.has(key.toLowerCase().replace(/[-_\s]/g, ""));
@@ -550,6 +549,9 @@ function redactAssignmentValue(
     while (lineEnd < text.length && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
     return { replacement: "[redacted]", nextIndex: lineEnd };
   }
+  if (text.startsWith("[redacted]", start)) {
+    return { replacement: "[redacted]", nextIndex: start + "[redacted]".length };
+  }
   let p = start;
   let schemeText = "";
   const scheme = /^(Bearer|Basic|Digest|Token)\s+/i.exec(text.slice(p));
@@ -559,6 +561,18 @@ function redactAssignmentValue(
   }
   if (p >= text.length) {
     return { replacement: `${schemeText}[redacted]`, nextIndex: p };
+  }
+  if (text[p] === "{" || text[p] === "[") {
+    const containerEnd = findJsonContainerEnd(text, p);
+    if (containerEnd >= 0) {
+      return {
+        replacement: `${text.slice(start, p)}[redacted]`,
+        nextIndex: containerEnd + 1,
+      };
+    }
+    let lineEnd = p;
+    while (lineEnd < text.length && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
+    return { replacement: `${text.slice(start, p)}[redacted]`, nextIndex: lineEnd };
   }
   let backslashes = 0;
   while (text[p + backslashes] === "\\") backslashes += 1;
@@ -585,9 +599,11 @@ function redactAssignmentValue(
     const contentStart = openEnd;
     const contentEnd = closeQuote - backslashes;
     const content = text.slice(contentStart, Math.max(contentStart, contentEnd));
-    const original = text.slice(p, closeQuote + 1);
     if (content === "[redacted]") {
-      return { replacement: `${text.slice(start, p)}${original}`, nextIndex: closeQuote + 1 };
+      return {
+        replacement: `${text.slice(start, p)}${text.slice(p, closeQuote + 1)}`,
+        nextIndex: closeQuote + 1,
+      };
     }
     const opening = text.slice(p, openEnd);
     const closing = text.slice(Math.max(openEnd, closeQuote - backslashes), closeQuote + 1);
@@ -631,10 +647,27 @@ function redactAssignments(text: string): string {
   return out;
 }
 
+function redactStandaloneAuth(text: string): string {
+  const authRe = /\b(Bearer|Basic|Digest)\s+/gi;
+  let out = "";
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = authRe.exec(text)) !== null) {
+    const valueStart = match.index + match[0].length;
+    if (valueStart < cursor) continue;
+    out += text.slice(cursor, match.index) + match[0];
+    const result = redactAssignmentValue(text, valueStart, "authorization");
+    out += result.replacement;
+    cursor = result.nextIndex;
+    authRe.lastIndex = Math.max(cursor, valueStart + 1);
+  }
+  out += text.slice(cursor);
+  return out;
+}
+
 function redactInlineText(text: string): string {
-  return redactAssignments(text)
+  return redactStandaloneAuth(redactAssignments(text))
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
-    .replace(/\b(Bearer|Basic|Digest)\s+(?!\[redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'\\,}\]]+)/gi, "$1 [redacted]")
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted-token]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted-token]")
     .replace(/\bAIza[0-9A-Za-z_-]{10,}/g, "[redacted-token]");
@@ -657,7 +690,7 @@ function redactValue(value: unknown, depth: number): unknown {
 }
 
 function redactEmbeddedJson(text: string, depth: number): string {
-  if (depth > REDACT_JSON_DEPTH_LIMIT) return redactInlineText(text);
+  if (depth > REDACT_JSON_DEPTH_LIMIT) return "[redacted]";
   let out = "";
   let index = 0;
   while (index < text.length) {
@@ -711,7 +744,7 @@ function redactEmbeddedJson(text: string, depth: number): string {
 }
 
 function redactText(text: string, depth: number): string {
-  if (depth > REDACT_JSON_DEPTH_LIMIT) return redactInlineText(text);
+  if (depth > REDACT_JSON_DEPTH_LIMIT) return "[redacted]";
   const parsed = tryParseJsonValue(text);
   if (parsed.ok) {
     const value = parsed.value;

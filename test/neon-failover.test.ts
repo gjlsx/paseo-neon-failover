@@ -1693,3 +1693,51 @@ describe("r6 regressions", () => {
     }
   });
 });
+
+describe("r7 regressions", () => {
+  test("redacts deeply wrapped json, container assignments, and escaped bearer", async () => {
+    const j = JSON.stringify;
+    const wrap = (raw: string) => j({ raw });
+    const d = j(j({ credentials: ["R7_A"] }));
+    const samples = [
+      wrap(wrap(d)),
+      `E42: ${wrap(wrap(d))}`,
+      j({ a: { b: { c: { d: { e: j(j("{\"access_token\":\n\"R5_TOK\"}")) } } } } }),
+      "credentials: [\"R7_A\"]",
+      "credentials=[{\"name\":\"R7_A\"}]",
+      "Bearer \\\"R7_A\\\"",
+    ];
+    const harness = await openHarness();
+    for (let index = 0; index < samples.length; index += 1) {
+      await harness.engine.handleTurn(turn(
+        architect(`r7-leak-${index + 1}`),
+        { kind: "failed", error: { code: "E42", message: samples[index] ?? "" } },
+        `turn-${index + 1}`,
+      ), harness.client);
+    }
+    const stateText = await readFile(harness.statePath, "utf8");
+    const blob = dumped(harness, stateText);
+    assert.equal(blob.includes("R7_A"), false);
+    assert.equal(blob.includes("R5_TOK"), false);
+    assert.equal(harness.notes.length, samples.length);
+  });
+
+  test("status/details/internal normal paragraphs after warnings do not trigger", async () => {
+    const cases = [
+      "正文\n⚠ RESOURCE_EXHAUSTED\n\nStatus: All checks passed.",
+      "正文\n⚠ {\n\n\"code\":\"RESOURCE_EXHAUSTED\"\n}\n\nDetails: This was only an example. No action needed.",
+      "正文\n⚠ FAILED_PRECONDITION\n\nInternal documentation is now up to date.",
+      "正文\n⚠ RESOURCE_EXHAUSTED\n\nInternal documentation is now up to date.",
+    ];
+    for (let index = 0; index < cases.length; index += 1) {
+      const harness = await openHarness();
+      harness.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: cases[index] ?? "" }];
+      await harness.engine.handleTurn(turn(architect(`r7-neg-${index + 1}`), { kind: "completed" }, "turn-1"), harness.client);
+      assert.equal(aswapCalls(harness).length, 0);
+      assert.equal(harness.agents.reloadCalls, 0);
+      assert.equal(harness.agents.sends.length, 0);
+      assert.equal(harness.notes.length, 0);
+      assert.equal(beeps(harness).length, 0);
+    }
+  });
+});
