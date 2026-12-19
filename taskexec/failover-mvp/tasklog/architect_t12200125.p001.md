@@ -10,3 +10,10 @@
 
 - `2026-12-20 01:25 +08:00`: D0 committed (`325c9e74682a9b15283deac0b03d14f38564d0c9`), finalized `SPEC.md` v1.0 incorporating all 5 P1 findings from Grok read-only design review (`01a28f4a-26ea-7ac2-bd54-03a8c6997c91`).
 - `2026-12-20 01:26 +08:00`: Claimed `t12200125.p001` (`todo -> doing`, D1) and dispatching `程序猿 · Grok` for Stage 1 implementation & unit tests.
+
+## r1 Dual-Track QA (`C1 = 1ad6f1965d2fb63bd79bb119fc031028731d8ec5`)
+
+- `2026-12-20 01:59 +08:00`:
+  - **Architect QA** (`docs/qa/t12200125.p001-r1-architect.md`): **BLOCK** — A1 (`continuePrompt` bare `"continue"`), A2 (`latestUsageReset` picks max weekly reset instead of 5h/exhausted window), A3 (`agent.open.before` ignores `purpose` & stale slot on reopen), A4 (500-char body cap + startup rules seed).
+  - **Archmage QA** (`大法师 · Astra (smith)`, `01a28f6d-174d-7489-ae8b-9b1943aacc2a`, `docs/qa/t12200125.p001-r1-archmage.md`): **BLOCK** — B1 (P0 credential redaction misses Bearer/JSON tokens), B2 (P1 exclude/include precedence misclassifies Inspector/Xiaoqing), B3 (P1 concurrent open misattributes launch slot + `reload_continue` stale slot), B4 (P1 multiline `⚠` block missed), B5 (P1 `refresh()` null/throw blind switch or silent exit), B6 (P1 unbounded `reload_continue` when `maxRetries` omitted).
+  - **Action**: Updated `SPEC.md` to v1.1 for exclude-first identity precedence, multiline `⚠` extraction, 3-state `guardTurn`, and default `maxRetries: 2`. Committing `D2` and dispatching visible `程序猿 · Grok` for targeted fix (`r1` → `C2`, first actual rework round = 1/3).

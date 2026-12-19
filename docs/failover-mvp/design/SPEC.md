@@ -1,6 +1,6 @@
 # `neon-failover` 插件设计定稿（v1.0 Final）
 
-- **状态**：Final（已采纳 `观察家 · Grok` 只读设计审稿全部 5 项 P1 与关键 P2 修订）
+- **状态**：Final v1.1（已采纳设计审稿 5 项 P1 及 r1 双路验收收敛的规则与并发澄清）
 - **仓库布局**：`D:\work\aiwork\paseo-neon-failover\main`（开发 Worktree：`worktrees\failover-mvp`，Scope：`failover-mvp`）
 - **关联任务表**：[`taskexec/failover-mvp/tasklist12200125.md`](../../../taskexec/failover-mvp/tasklist12200125.md)（任务行 `t12200125.p001`）
 - **运行环境**：Windows + Paseo `>=0.21.1`（`--server-only` 纯后端插件）+ `aswap 0.3.x` + `agy 1.6.x` + Node `>=22`
@@ -31,12 +31,12 @@
 ### 2.1 目标角色精准识别（仅响应 `架构师 · Neon`）
 1. **新建会话打标（`agent.create.before`）**：
    - 始终**保留并透传 `request.metadata` 已有键**（`{ ...(request.metadata ?? {}), ... }`）。
-   - 仅当 `config.provider === "antigravity"` 且 `config.systemPrompt` 为非空字符串时判定角色，且**仅匹配提示词身份开头段（前 240 字符）**，防止架构师提示词正文提及「检查员 · Neon」「小青」等同事称谓时被误标 `excluded`：
-     - 命中 `includeIdentityPatterns`（默认 `["你是「架构师 · Neon」", "架构师 · Neon"]`）→ 写入 `metadata.neonFailoverRole = "architect"`；
-     - 否则若命中 `excludeIdentityPatterns`（默认 `["你是「检查员 · Neon」", "你是小青", "你是小白", "你是「大法师", "你是「程序猿", "你是「观察家"]`）→ 写入 `metadata.neonFailoverRole = "excluded"`；
-     - 若 `config.systemPrompt` 缺失，不盲目打标，交由回合期兼容逻辑判断。
+   - 仅当 `config.provider === "antigravity"` 且 `config.systemPrompt` 为非空字符串时判定角色，且**仅匹配提示词身份开头段（前 240 字符）**，并**严格先判定排除身份再判定纳入身份**（防止「检查员 · Neon」「小青」在开头提及「架构师 · Neon」时被误标为 `architect`）：
+     - 先查 `excludeIdentityPatterns`（默认 `["你是「检查员 · Neon」", "你是小青", "你是小白", "你是「大法师", "你是「程序猿", "你是「观察家"]`）→ 命中立即写入 `metadata.neonFailoverRole = "excluded"`；
+     - 否则查 `includeIdentityPatterns`（默认 `["你是「架构师 · Neon」"]`）→ 命中写入 `metadata.neonFailoverRole = "architect"`；
+     - 若 `config.systemPrompt` 缺失或均未命中，不盲目打标，交由回合期兼容逻辑判断。
 2. **会话打开记录启动槽位（`agent.open.before`）**：
-   - 对 `provider === "antigravity"` 且 `!background` 的会话，以非阻塞/尽力方式（超时 ≤3s）从 `aswap list --json --cached`（或已缓存的 `state.lastKnownActiveSlot`）读取当前活动槽位，写入内存与状态文件的 `agentLaunchSlots[agentId]`（若尚未记录），作为后续精准归因的依据；不阻塞或拒绝会话打开。
+   - 忽略 `request.purpose === "history"`（仅历史浏览，不启动活进程）；仅对 `purpose === "interactive"` 且 `provider === "antigravity"` 且 `!background` 的会话，**在进入写锁前**立即以非阻塞/尽力方式（超时 ≤3s）采样当前 `aswap list --json --cached` 活动槽位，再原子写入 `agentLaunchSlots[agentId]`（避免排在并发 `failover` 锁后误采到切换后的新槽位）；不阻塞或拒绝会话打开。
 3. **回合结束准入判定（`agent.turn.after`）**：
    - 硬门槛：`agent.provider === "antigravity"` 且 `!agent.background` 且 `agent.parentAgentId === null`。
    - `agent.metadata.neonFailoverRole === "excluded"` → 忽略。
@@ -56,7 +56,9 @@
 2. **Timeline `assistant_message` 通道**（`event.turnId !== null` 时）：
    - 调用 `paseo.agents.ref(agent.id).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true })`，严格过滤 `entry.turnId === event.turnId`。
    - 若返回空（`turnId === null` 或已有更新回合），记录精简日志（不视作崩溃，仍继续处理 `outcome` 通道文本）。
-   - 遍历该回合全部 `assistant_message` 条目，仅提取**满足「整段去空白后以 `⚠` 开头」或「存在以 `⚠` 开头且位于消息末尾（或末尾连续 `⚠` 块）」的告警行**，避免模型在正常正文中间引用 `⚠` 时误触发。
+   - 遍历该回合全部 `assistant_message` 条目，仅提取**满足以下任一条件**的告警块，避免模型在正常正文中间引用 `⚠` 时误触发：
+     - 整条消息去前导空白后以 `⚠` 开头（支持多行错误消息，整段保留）；或
+     - 消息末尾存在以 `⚠` 开头的末尾告警块（从末尾最后一段以 `⚠` 起始的行起至消息结尾，覆盖多行续行，但若中间出现正常非错误正文段落则不向上吞并）。
 3. **合并判定事件**：
    - `sourceKind`: `"failed" | "canceled" | "completed_warning"`（若 `outcome.kind === "completed"` 且未提取到合法 `⚠` 告警行，则视为正常完成，直接返回，不触发任何规则）。
    - `combinedText`: 合并去重后的错误/告警文本，送入规则引擎匹配。
@@ -67,7 +69,7 @@
 - 支持的动作（`RuleAction`）：
   - `"failover_aswap_reload_continue"`：按 §2.4 执行切号与原地续跑；
   - `"alert_user"`：按 §2.5 发送 3 声长鸣 + Paseo 消息通知（不切号）；
-  - `"reload_continue"`：同号原地 `reload()` + `send(continue)`（受 `maxRetries` 限制，超限转 `alert_user`）；
+  - `"reload_continue"`：同号原地 `reload()` + `send(continue)`（受 `maxRetries` 限制，未配置时默认上限为 `2`，超限转 `alert_user`；成功后同步刷新该会话 `agentLaunchSlots`）；
   - `"ignore"`：静默忽略。
 - 单条规则字段：`id`、`enabled`、`description`、`match: { sourceKinds, anyPatterns, allPatterns?, caseInsensitive? }`、`action`、`cooldownMinutes?`、`maxRetries?`、`continuePrompt?`、`notificationTitle?`、`notificationBody?`、`sound?`（可覆盖 `count`/`frequencyHz`/`durationMs`/`gapMs`）。
 - 规则正则编译带安全保护：非法正则记录日志并跳过该条规则（不影响后续规则）。
@@ -98,8 +100,11 @@
 - `recentAlerts: Record<string, string>`（去重时间）
 
 执行步骤（全程在进程内串行互斥锁内执行）：
-1. **活动回合防打断校验**：
-   - 调用 `paseo.agents.ref(agent.id).refresh()`；若 `snapshot.status === "running"` 且 `snapshot.activeTurn?.turnId && snapshot.activeTurn.turnId !== event.turnId`（说明用户已在钩子运行期间发起了新回合），**立即放弃本次 `reload()`** 并记日志，严禁打断用户正在进行的回合。
+1. **活动回合防打断校验（三态返回）**：
+   - 调用 `paseo.agents.ref(agent.id).refresh()`，明确区分三态：
+     - 确认无更新运行回合 → 放行；
+     - `snapshot.status === "running"` 且 `snapshot.activeTurn?.turnId && snapshot.activeTurn.turnId !== event.turnId` → 放弃本次 `reload()` 并记日志，不打断用户；
+     - `snapshot === null` 或 `refresh()` 抛错 → 无法确认会话状态，**禁止盲目切号/重载**，立即升级触发 **`alert_user`**（3 声长鸣 + 通知；若发生在已切号之后，在通知中注明新槽位已生效但需人工恢复）。
 2. **读取本机槽位列表（离线无网络）**：
    - 调用 `aswap list --json --cached`（超时 15s，不走 shell；失败则转 `alert_user`）。
    - 解析 `activeAccountNumber` 与所有可用槽位 `accounts.filter(a => !a.disabled && !a.quarantined)` 的 `number` 及可选 `usage` 中的未来 `resetsAt`；**解析后立即丢弃 `email`**。
