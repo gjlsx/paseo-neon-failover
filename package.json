@@ -1,7 +1,9 @@
 {
   "name": "neon-failover",
+  "description": "架构师 · Neon 的限额自动切号原地续跑，以及异常中断三声长鸣通知。",
   "private": true,
   "version": "0.0.0",
+  "type": "module",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
@@ -11,7 +13,8 @@
     "server/"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --import ./test/ts-resolve-hook.mjs --test test/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.1",

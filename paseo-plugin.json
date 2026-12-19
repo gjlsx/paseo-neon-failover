@@ -1,6 +1,7 @@
 {
   "id": "neon-failover",
-  "$comment": "Add \"name\": \"My plugin\" to set a display name. Add \"icon\": \"assets/icon.png\" for a PNG inside the package. Capture default media screenshots in English (Settings -> Language -> English) using paths relative to this manifest or HTTPS URLs, and put localized screenshots in translations.<locale>.media. Include local assets in package.json files.",
+  "name": "Neon 架构师故障转移",
+  "description": "架构师 · Neon 遇到限额时自动切换备用账号，并在当前会话原地续跑。其他异常中断会三声长鸣并通知。",
   "media": [],
   "requirements": {
     "paseo": ">=0.21.1"
