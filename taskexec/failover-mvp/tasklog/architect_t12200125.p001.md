@@ -62,3 +62,11 @@
   - **Architect r6 re-review** (`docs/qa/t12200125.p001-r6-architect-rereview.md`): accepted BLOCK; r6 architect PASS superseded.
   - **C7**: `5e6264939d77c49f0bd03913b3c0a5b6963d4b81` — JSON string literal parsing in embedded scan + recursive redaction; standalone Bearer/Basic/Digest restored; Cookie/Set-Cookie keys and header-line masking; narrowed blank-line continuation heuristic; added 2 r6 regression tests (52/52 pass). `docs/qa/t12200125.p001-r7-architect.md`: **PASS (architect side)**.
   - **Action**: Committing `D8` (QA archive) and dispatching fresh visible `大法师 · Astra` for r7 independent read-only verification.
+
+## r7 Archmage Result & r8 Dispatch (`C8 = 1fd36262b647bff0c446fa209c6f497cf3d8738c`)
+
+- `2026-12-20 07:20 +08:00`:
+  - **Archmage QA r7** (`大法师 · Astra`, `66d81afe-0731-4f3b-ae1c-24d0814feee9`; `docs/qa/t12200125.p001-r7-archmage.md`): **BLOCK** — B1 (deep nested JSON hits depth fallback leaking; credentials container assignments and escaped Bearer leak) and B4-EXT (Status/Details/Internal normal prose after blank line still triggers). r6 cases PASS.
+  - **Architect r7 re-review** (`docs/qa/t12200125.p001-r7-architect-rereview.md`): accepted BLOCK; r7 architect PASS superseded.
+  - **C8**: `1fd36262b647bff0c446fa209c6f497cf3d8738c` — conservative `[redacted]` at depth exhaustion (limit raised to 10), container-aware assignment consumption, scanner-based standalone auth supporting escaped quotes, tightened warning continuation heuristic; added 2 r7 regression tests (54/54 pass). `docs/qa/t12200125.p001-r8-architect.md`: **PASS (architect side)**.
+  - **Action**: Committing `D9` (QA archive) and dispatching fresh visible `大法师 · Astra` for r8 independent read-only verification.
