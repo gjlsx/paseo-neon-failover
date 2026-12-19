@@ -30,3 +30,11 @@
 - `2026-12-20 02:40 +08:00`:
   - **Architect QA** (`docs/qa/t12200125.p001-r3-architect.md`): **PASS（架构师侧）** — B1（混合/格式化/转义 JSON 凭据脱敏顺序）与 B4（正文后单换行多行 `⚠` 告警块）均已修复，42/42 单测通过，`tsc --noEmit` 0 error。
   - **Action**: Committing `C3` and dispatching fresh visible `大法师 · Astra (smith)` for r3 independent read-only verification.
+
+## r3 Archmage Result & r4 Dispatch (`C4 = 467bd0d8113fd19cda2c484e776b541e0c4d1c50`)
+
+- `2026-12-20 05:45 +08:00`:
+  - **Archmage QA r3** (`大法师 · Astra`, `6b3ed564-ba81-47eb-92c3-023cb0466176`; `docs/qa/t12200125.p001-r3-archmage.md`): **BLOCK** — B1 (nested/escaped JSON leak + bare `key=value` regression from `\s` template escape) and B4 (>4 continuation lines dropped by arbitrary cap). All other r1/r2 items PASS.
+  - **Architect r3 re-review** (`docs/qa/t12200125.p001-r3-architect-rereview.md`): accepted BLOCK; r3 architect PASS superseded.
+  - **C4**: `467bd0d8113fd19cda2c484e776b541e0c4d1c50` — structural recursive JSON redaction + fixed inline regex escaping; removed 4-line warning cap; added 3 r3 regression tests (45/45 pass). `docs/qa/t12200125.p001-r4-architect.md`: **PASS (architect side)**.
+  - **Action**: Committing `D5` (QA archive + SPEC title v1.1) and dispatching fresh visible `大法师 · Astra` for r4 independent read-only verification.

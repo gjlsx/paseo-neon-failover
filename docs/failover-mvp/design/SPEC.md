@@ -1,4 +1,4 @@
-# `neon-failover` 插件设计定稿（v1.0 Final）
+# `neon-failover` 插件设计定稿（v1.1 Final）
 
 - **状态**：Final v1.1（已采纳设计审稿 5 项 P1 及 r1 双路验收收敛的规则与并发澄清）
 - **仓库布局**：`D:\work\aiwork\paseo-neon-failover\main`（开发 Worktree：`worktrees\failover-mvp`，Scope：`failover-mvp`）
