@@ -12,7 +12,7 @@ const ACTIONS = [
 const IDENTITY_HEAD_CHARS = 240;
 const MAX_RULES = 100;
 const MAX_PATTERN_LENGTH = 1000;
-const SECRET_KEY = "access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|client[_-]?secret|secret[_-]?key|password|secret|authorization|token|credential|credentials|auth";
+const SECRET_KEY = "access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|apikey|client[_-]?secret|secret[_-]?key|password|secret|authorization|proxy-authorization|cookie|set[_-]?cookie|token|credential|credentials|auth";
 
 export const DEFAULT_CONTINUE_PROMPT = "已自动切换至备用账号（槽位 {{slot}}）并原地重载会话，请先核对当前上下文与工作树状态，勿重复派工或重复提交，然后继续完成未尽步骤。";
 
@@ -321,8 +321,7 @@ function looksLikeWarningContinuation(line: string): boolean {
   if (!trimmed) return true;
   if (trimmed.startsWith(WARNING_MARK)) return true;
   if (/^[}\]],?$/.test(trimmed)) return true;
-  if (/^["'][^"']+["']\s*:/.test(trimmed)) return true;
-  if (/^[A-Za-z_][A-Za-z0-9_ .-]*\s*:\s*\S+/.test(trimmed)) return true;
+  if (/^(?:code|status|service|request|details?|error|message|reason|retry|reset)\s*:/i.test(trimmed)) return true;
   if (/^(?:Resets in|FAILED_PRECONDITION|RESOURCE_EXHAUSTED|INTERNAL|UNAVAILABLE|PERMISSION_DENIED|UNAUTHENTICATED|INVALID_ARGUMENT|DEADLINE_EXCEEDED)\b/i.test(trimmed)) return true;
   return false;
 }
@@ -517,11 +516,40 @@ function findJsonContainerEnd(text: string, start: number): number {
 }
 
 const ASSIGN_KEY_RE = new RegExp(
-  `(?<![A-Za-z0-9_])(?:${SECRET_KEY})(?![A-Za-z0-9_])(?:\\\\*["']?)\\s*(?:\\\\[nrt]|\\s)*[:=](?:\\\\[nrt]|\\s)*`,
+  `(?<![A-Za-z0-9_])(?<key>(?:${SECRET_KEY}))(?![A-Za-z0-9_])(?:\\\\*["']?)\\s*(?:\\\\[nrt]|\\s)*[:=](?:\\\\[nrt]|\\s)*`,
   "gi",
 );
 
-function redactAssignmentValue(text: string, start: number): { replacement: string; nextIndex: number } {
+function findJsonStringEnd(text: string, start: number): number {
+  let escaped = false;
+  for (let index = start + 1; index < text.length; index += 1) {
+    const ch = text[index];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+    } else if (ch === "\n" || ch === "\r") {
+      return -1;
+    } else if (ch === "\"") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function redactAssignmentValue(
+  text: string,
+  start: number,
+  key: string,
+): { replacement: string; nextIndex: number } {
+  const normalizedKey = key.toLowerCase().replace(/[-_\s]/g, "");
+  if (normalizedKey === "cookie" || normalizedKey === "setcookie") {
+    let lineEnd = start;
+    while (lineEnd < text.length && text[lineEnd] !== "\n" && text[lineEnd] !== "\r") lineEnd += 1;
+    return { replacement: "[redacted]", nextIndex: lineEnd };
+  }
   let p = start;
   let schemeText = "";
   const scheme = /^(Bearer|Basic|Digest|Token)\s+/i.exec(text.slice(p));
@@ -594,7 +622,7 @@ function redactAssignments(text: string): string {
     const valueStart = match.index + match[0].length;
     if (valueStart < cursor) continue;
     out += text.slice(cursor, valueStart);
-    const result = redactAssignmentValue(text, valueStart);
+    const result = redactAssignmentValue(text, valueStart, match.groups?.key ?? "");
     out += result.replacement;
     cursor = result.nextIndex;
     ASSIGN_KEY_RE.lastIndex = Math.max(cursor, valueStart + 1);
@@ -606,6 +634,7 @@ function redactAssignments(text: string): string {
 function redactInlineText(text: string): string {
   return redactAssignments(text)
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
+    .replace(/\b(Bearer|Basic|Digest)\s+(?!\[redacted\])(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'\\,}\]]+)/gi, "$1 [redacted]")
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted-token]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted-token]")
     .replace(/\bAIza[0-9A-Za-z_-]{10,}/g, "[redacted-token]");
@@ -633,6 +662,24 @@ function redactEmbeddedJson(text: string, depth: number): string {
   let index = 0;
   while (index < text.length) {
     const ch = text[index];
+    if (ch === "\"") {
+      const end = findJsonStringEnd(text, index);
+      if (end > index) {
+        try {
+          const parsed: unknown = JSON.parse(text.slice(index, end + 1));
+          if (typeof parsed === "string") {
+            out += JSON.stringify(redactText(parsed, depth + 1));
+            index = end + 1;
+            continue;
+          }
+        } catch {
+          // fall through and copy the quote character
+        }
+      }
+      out += ch;
+      index += 1;
+      continue;
+    }
     if (ch !== "{" && ch !== "[") {
       out += ch;
       index += 1;

@@ -1644,3 +1644,52 @@ describe("r5 regressions", () => {
     assertBeep(beeps(repeat)[0]);
   });
 });
+
+describe("r6 regressions", () => {
+  test("redacts prefixed multi-layer serialized json and auth/cookie headers", async () => {
+    const s = JSON.stringify(JSON.stringify("{\"access_token\":\n\"R5_TOK\"}"));
+    const s2 = JSON.stringify(s);
+    const samples = [
+      s,
+      `E42: ${s}`,
+      `⚠ ${s}`,
+      `E42: ${s2}`,
+      "Bearer R6_CANARY",
+      "Cookie: session=R6_COOKIE; other=R6_COOKIE2",
+      "Authorization: Basic X0Rlc3RfQ3JlZA==",
+      JSON.stringify(JSON.stringify({ credentials: ["R6_CRED1", "R6_CRED2"] })),
+    ];
+    const harness = await openHarness();
+    for (let index = 0; index < samples.length; index += 1) {
+      await harness.engine.handleTurn(turn(
+        architect(`r6-leak-${index + 1}`),
+        { kind: "failed", error: { code: "E42", message: samples[index] ?? "" } },
+        `turn-${index + 1}`,
+      ), harness.client);
+    }
+    const stateText = await readFile(harness.statePath, "utf8");
+    const blob = dumped(harness, stateText);
+    for (const needle of ["R5_TOK", "R6_CANARY", "R6_COOKIE", "R6_COOKIE2", "X0Rlc3RfQ3JlZA==", "R6_CRED1", "R6_CRED2"]) {
+      assert.equal(blob.includes(needle), false, `leaked ${needle}`);
+    }
+    assert.equal(harness.notes.length, samples.length);
+  });
+
+  test("normal english paragraphs after a warning block do not trigger alerts or switches", async () => {
+    const cases = [
+      "正文\n⚠ RESOURCE_EXHAUSTED\n\nSummary: All checks passed.",
+      "正文\n⚠ {\n\n\"code\":\"RESOURCE_EXHAUSTED\"\n}\n\nNote: this was only an example. No action needed.",
+      "正文\n⚠ FAILED_PRECONDITION\n\nNext steps: Please read the guide.",
+    ];
+    for (let index = 0; index < cases.length; index += 1) {
+      const harness = await openHarness();
+      harness.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: cases[index] ?? "" }];
+      await harness.engine.handleTurn(turn(architect(`r6-neg-${index + 1}`), { kind: "completed" }, "turn-1"), harness.client);
+      assert.equal(aswapCalls(harness).length, 0);
+      assert.equal(harness.agents.reloadCalls, 0);
+      assert.equal(harness.agents.sends.length, 0);
+      assert.equal(harness.notes.length, 0);
+      assert.equal(beeps(harness).length, 0);
+    }
+  });
+});
