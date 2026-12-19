@@ -6,6 +6,7 @@ import {
   extractWarningBlocks,
   matchRule,
   outcomeText,
+  DEFAULT_RELOAD_CONTINUE_PROMPT,
   parseResetTime,
   redactSecrets,
   renderContinuePrompt,
@@ -440,7 +441,11 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
         logger.error("aswap list failed while refreshing launch slot");
       }
       const slot = state.agentLaunchSlots[agentId] ?? state.lastKnownActiveSlot;
-      await agents.send(agentId, renderContinuePrompt(rule.continuePrompt, slot), { activeTurnBehavior: "queue" });
+      await agents.send(
+        agentId,
+        renderContinuePrompt(rule.continuePrompt, slot, DEFAULT_RELOAD_CONTINUE_PROMPT),
+        { activeTurnBehavior: "queue" },
+      );
     } catch {
       logger.error(`reload_continue failed for ${agentId}`);
       await alert(state, {

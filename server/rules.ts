@@ -16,8 +16,14 @@ const SECRET_KEY = "access_token|refresh_token|id_token|api_key|apikey|password|
 
 export const DEFAULT_CONTINUE_PROMPT = "已自动切换至备用账号（槽位 {{slot}}）并原地重载会话，请先核对当前上下文与工作树状态，勿重复派工或重复提交，然后继续完成未尽步骤。";
 
-export function renderContinuePrompt(prompt: string | undefined, slot: number | null): string {
-  const text = prompt && prompt.trim() ? prompt : DEFAULT_CONTINUE_PROMPT;
+export const DEFAULT_RELOAD_CONTINUE_PROMPT = "已原地重载当前会话，请先核对当前上下文与工作树状态，勿重复派工或重复提交，然后继续完成未尽步骤。";
+
+export function renderContinuePrompt(
+  prompt: string | undefined,
+  slot: number | null,
+  fallback = DEFAULT_CONTINUE_PROMPT,
+): string {
+  const text = prompt && prompt.trim() ? prompt : fallback;
   return text.replaceAll("{{slot}}", slot === null ? "" : String(slot));
 }
 
@@ -321,8 +327,8 @@ function lastParagraph(text: string): string {
 }
 
 /**
- * Keep a warning that opens the message or the last paragraph, including wrapped
- * lines, or a trailing run of warning lines. A ⚠ cited in the middle of a normal reply stays out.
+ * Keep a warning that opens the message or the last paragraph, including a short
+ * single-newline tail. A ⚠ cited inside a normal reply stays out.
  */
 export function extractWarningBlocks(text: string): string[] {
   const trimmed = text.trim();
@@ -330,16 +336,23 @@ export function extractWarningBlocks(text: string): string[] {
   if (trimmed.startsWith(WARNING_MARK)) return [trimmed];
   const last = lastParagraph(trimmed);
   if (!last) return [];
-  if (last.startsWith(WARNING_MARK)) return [last];
-  const trailing: string[] = [];
-  const lines = last.split("\n");
+  const lines = last.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
+  const first = lines[0];
+  if (!first) return [];
+  if (isWarningLine(first)) return [last];
+  let lastWarnIdx = -1;
   for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index]?.trim() ?? "";
-    if (!line) continue;
-    if (!isWarningLine(line)) break;
-    trailing.push(line);
+    if (isWarningLine(lines[index] ?? "")) {
+      lastWarnIdx = index;
+      break;
+    }
   }
-  return trailing.reverse();
+  if (lastWarnIdx < 0) return [];
+  let startIdx = lastWarnIdx;
+  while (startIdx > 0 && isWarningLine(lines[startIdx - 1] ?? "")) startIdx -= 1;
+  const trailingContinuation = lines.length - 1 - lastWarnIdx;
+  if (trailingContinuation <= 4) return [lines.slice(startIdx).join("\n")];
+  return [];
 }
 
 export function outcomeText(outcome: { kind: "completed" } | { kind: "failed"; error: { message: string; code?: string } } | { kind: "canceled"; reason: string }): string {
@@ -403,14 +416,25 @@ export function classifyIdentity(
 }
 
 export function redactSecrets(text: string): string {
-  const quotedKey = new RegExp(`(["'])(${SECRET_KEY})\\1\\s*:\\s*(["'])(?:\\\\.|(?!\\3)[^\\\\])*\\3`, "gi");
-  const bareKey = new RegExp(`\\b(${SECRET_KEY})\\b\\s*[:=]\\s*(?:"[^"]*"|'[^']*'|\\S+)`, "gi");
+  const escapedKey = new RegExp(
+    `\\\\"(${SECRET_KEY})\\\\"\\s*:\\s*\\\\"(?:\\\\.|[^"\\\\])*\\\\"`,
+    "gi",
+  );
+  const quotedKey = new RegExp(
+    `(["'])(${SECRET_KEY})\\1\\s*:\\s*(["'])(?:\\\\.|(?!\\3)[^\\\\])*\\3`,
+    "gi",
+  );
+  const bareKey = new RegExp(
+    `\\b(${SECRET_KEY})\\b\\s*[:=]\\s*(?:"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\s"',}\\]]+)`,
+    "gi",
+  );
   return text
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
-    .replace(/\b((?:authorization\s*:\s*)?bearer)\s+\S+/gi, "$1 [redacted]")
+    .replace(escapedKey, (_match, key: string) => `\\"${key}\\": \\"[redacted]\\"`)
     .replace(quotedKey, (_match, quote: string, key: string, valueQuote: string) => (
       `${quote}${key}${quote}: ${valueQuote}[redacted]${valueQuote}`
     ))
+    .replace(/\b((?:authorization\s*:\s*)?bearer)\s+[^\s"'\\,}\]]+/gi, "$1 [redacted]")
     .replace(bareKey, "$1=[redacted]")
     .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted-token]")
     .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted-token]")

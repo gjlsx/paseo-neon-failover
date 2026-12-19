@@ -5,7 +5,14 @@ import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { parseSlotList } from "../server/adapters.js";
 import { createFailoverEngine, type FailoverEngine } from "../server/engine.js";
-import { builtinRules, extractWarningBlocks, parseResetTime, redactSecrets, renderContinuePrompt } from "../server/rules.js";
+import {
+  DEFAULT_RELOAD_CONTINUE_PROMPT,
+  builtinRules,
+  extractWarningBlocks,
+  parseResetTime,
+  redactSecrets,
+  renderContinuePrompt,
+} from "../server/rules.js";
 import type {
   AgentClient,
   AgentSnapshotView,
@@ -323,6 +330,15 @@ describe("warning extraction and reset parsing", () => {
       ["⚠ RESOURCE_EXHAUSTED: usage limit reached.\nResets in 1h"],
     );
     assert.deepEqual(extractWarningBlocks("正文中间段落引用 ⚠ usage limit。\n\n正常回复，本轮已经完成。"), []);
+    const locationTail = "⚠ FAILED_PRECONDITION (code 400):\nUser location is not supported for the API use.";
+    assert.deepEqual(extractWarningBlocks(`正常正文。\n${locationTail}`), [locationTail]);
+    assert.deepEqual(extractWarningBlocks(`正常正文。\r\n${locationTail.replace(/\n/g, "\r\n")}`), [locationTail]);
+    assert.deepEqual(
+      extractWarningBlocks("正常正文。\n⚠ RESOURCE_EXHAUSTED\nResets in 1h"),
+      ["⚠ RESOURCE_EXHAUSTED\nResets in 1h"],
+    );
+    assert.deepEqual(extractWarningBlocks("文中提到 ⚠ 符号"), []);
+    assert.deepEqual(extractWarningBlocks("前面段落出现 ⚠ FAILED_PRECONDITION。\n\n正常回复，本轮已经完成。"), []);
   });
 
   test("parses Resets in durations and redacts secrets", () => {
@@ -1281,6 +1297,118 @@ describe("r1 regressions", () => {
     assert.ok(state.slots["1"]);
     assert.equal(state.slots["2"], undefined);
     assert.equal(harness.agents.sends[1]?.text, "槽位 2");
+  });
+});
+
+describe("r2 regressions", () => {
+  test("redacts mixed, pretty, and escaped json secrets end to end", async () => {
+    const samples = [
+      '{"Authorization":"Bearer DUMMY_AUTH", "refresh_token":"DUMMY_REFRESH"}',
+      '{\n  "Authorization": "Bearer DUMMY_AUTH",\n  "access_token": "DUMMY_ACCESS"\n}',
+      '{"raw":"{\\"Authorization\\":\\"Bearer DUMMY_AUTH\\",\\"access_token\\":\\"DUMMY_ACCESS\\",\\"refresh_token\\":\\"DUMMY_REFRESH\\"}"}',
+    ];
+    for (const sample of samples) {
+      const redacted = redactSecrets(sample);
+      assert.equal(redacted.includes("DUMMY_AUTH"), false);
+      assert.equal(redacted.includes("DUMMY_ACCESS"), false);
+      assert.equal(redacted.includes("DUMMY_REFRESH"), false);
+    }
+    const harness = await openHarness();
+    for (let index = 0; index < samples.length; index += 1) {
+      const message = samples[index] ?? "";
+      await harness.engine.handleTurn(turn(
+        architect(`agent-${index + 1}`),
+        { kind: "failed", error: { message } },
+        `turn-${index + 1}`,
+      ), harness.client);
+    }
+    const stateText = await readFile(harness.statePath, "utf8");
+    const blob = dumped(harness, stateText);
+    assert.equal(blob.includes("DUMMY_AUTH"), false);
+    assert.equal(blob.includes("DUMMY_ACCESS"), false);
+    assert.equal(blob.includes("DUMMY_REFRESH"), false);
+    assert.equal(harness.notes.length, 3);
+    assert.equal(beeps(harness).length, 3);
+  });
+
+  test("a single newline before a multiline warning alerts or switches", async () => {
+    const locationLf = "正常正文。\n⚠ FAILED_PRECONDITION (code 400):\nUser location is not supported for the API use.";
+    const location = await openHarness();
+    location.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: locationLf }];
+    await location.engine.handleTurn(turn(architect("loc-lf"), { kind: "completed" }), location.client);
+    assert.equal(aswapCalls(location).length, 0);
+    assert.equal(location.notes[0]?.title, "架构师地区限制");
+    assertBeep(beeps(location)[0]);
+
+    const locationCr = await openHarness();
+    locationCr.agents.timeline = [{
+      turnId: "turn-1",
+      itemType: "assistant_message",
+      text: locationLf.replace(/\n/g, "\r\n"),
+    }];
+    await locationCr.engine.handleTurn(turn(architect("loc-cr"), { kind: "completed" }), locationCr.client);
+    assert.equal(aswapCalls(locationCr).length, 0);
+    assert.equal(locationCr.notes[0]?.title, "架构师地区限制");
+    assertBeep(beeps(locationCr)[0]);
+
+    const quota = await openHarness();
+    const warning = "正常正文。\n⚠ RESOURCE_EXHAUSTED\nResets in 1h";
+    quota.agents.timeline = [{ turnId: "turn-1", itemType: "assistant_message", text: warning }];
+    await quota.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-1"), quota.client);
+    assert.equal(aswapCalls(quota, "switch").length, 1);
+    assert.equal(quota.agents.reloadCalls, 1);
+    assert.equal(quota.agents.sends.length, 1);
+    assert.equal(beeps(quota).length, 0);
+    assert.equal((await readState(quota)).slots["2"]?.limitedUntil, "2026-12-20T01:00:00.000Z");
+
+    quota.now = T0 + 5000;
+    quota.agents.timeline = [{ turnId: "turn-2", itemType: "assistant_message", text: warning }];
+    await quota.engine.handleTurn(turn(architect(), { kind: "completed" }, "turn-2"), quota.client);
+    assert.equal(aswapCalls(quota, "switch").length, 1);
+    const cooled = await readState(quota);
+    assert.ok(cooled.slots["1"]);
+    assert.ok(cooled.slots["2"]);
+    assertBeep(beeps(quota)[0]);
+
+    const quiet = await openHarness();
+    quiet.agents.timeline = [
+      {
+        turnId: "turn-1",
+        itemType: "assistant_message",
+        text: "文中提到 ⚠ 符号，然后正常结束。",
+      },
+      {
+        turnId: "turn-1",
+        itemType: "assistant_message",
+        text: "前面段落出现 ⚠ FAILED_PRECONDITION。\n\n正常回复，本轮已经完成。",
+      },
+    ];
+    await quiet.engine.handleTurn(turn(architect("quiet"), { kind: "completed" }), quiet.client);
+    assert.equal(aswapCalls(quiet).length, 0);
+    assert.equal(quiet.notes.length, 0);
+    assert.equal(beeps(quiet).length, 0);
+  });
+
+  test("reload_continue without continuePrompt does not claim a slot switch", async () => {
+    const harness = await openHarness();
+    await writeFile(harness.rulesPath, JSON.stringify({
+      version: 1,
+      alertDedupSeconds: 60,
+      rules: [{
+        id: "retry_net",
+        enabled: true,
+        description: "网络抖动原地重试",
+        match: { sourceKinds: ["failed"], anyPatterns: ["NET_BLIP"] },
+        action: "reload_continue",
+        maxRetries: 2,
+      }],
+    }, null, 2));
+    await harness.engine.handleTurn(turn(
+      architect(),
+      { kind: "failed", error: { message: "NET_BLIP" } },
+    ), harness.client);
+    assert.equal(harness.agents.sends[0]?.text, DEFAULT_RELOAD_CONTINUE_PROMPT);
+    assert.equal((harness.agents.sends[0]?.text ?? "").includes("已自动切换至备用账号"), false);
   });
 });
 
