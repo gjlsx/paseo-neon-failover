@@ -41,16 +41,38 @@ function integer(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) ? value : null;
 }
 
+const USAGE_HORIZON_MS = 24 * 60 * 60 * 1000;
+
+function windowExhausted(window: Record<string, unknown>): boolean {
+  const remaining = window.remainingPct;
+  if (typeof remaining === "number" && Number.isFinite(remaining) && remaining <= 0) return true;
+  const used = window.usedPct;
+  return typeof used === "number" && Number.isFinite(used) && used >= 100;
+}
+
+function windowHasRatio(window: Record<string, unknown>): boolean {
+  return typeof window.remainingPct === "number" || typeof window.usedPct === "number";
+}
+
 function latestUsageReset(usage: unknown, nowMs: number): string | null {
   if (!isRecord(usage)) return null;
-  let best: number | null = null;
+  let exhaustedAt: number | null = null;
+  let earliestBare: number | null = null;
+  const horizon = nowMs + USAGE_HORIZON_MS;
   for (const window of Object.values(usage)) {
     if (!isRecord(window) || typeof window.resetsAt !== "string") continue;
     const stamp = Date.parse(window.resetsAt);
     if (!Number.isFinite(stamp) || stamp <= nowMs) continue;
-    if (best === null || stamp > best) best = stamp;
+    if (windowExhausted(window)) {
+      if (exhaustedAt === null || stamp < exhaustedAt) exhaustedAt = stamp;
+      continue;
+    }
+    if (!windowHasRatio(window) && stamp <= horizon && (earliestBare === null || stamp < earliestBare)) {
+      earliestBare = stamp;
+    }
   }
-  return best === null ? null : new Date(best).toISOString();
+  const chosen = exhaustedAt ?? earliestBare;
+  return chosen === null ? null : new Date(chosen).toISOString();
 }
 
 export function parseSlotList(raw: string, nowMs: number): SlotList {

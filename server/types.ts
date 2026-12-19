@@ -178,4 +178,6 @@ export interface OpenSlotInput {
   agentId: string;
   provider: string;
   background: boolean;
+  purpose?: "interactive" | "history";
+  reason?: "create" | "resume" | "refresh" | "import";
 }

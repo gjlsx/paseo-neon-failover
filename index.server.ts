@@ -69,6 +69,9 @@ export default function contribute(server: PluginServerContext): () => void {
     },
     clock: { now: () => Date.now() },
   });
+  void engine.init().catch(() => {
+    console.error("[neon-failover] rules init failed");
+  });
 
   const removeCreate = server.addHook("agent.create.before", async ({ request }) => {
     try {
@@ -93,6 +96,8 @@ export default function contribute(server: PluginServerContext): () => void {
         agentId: request.agentId,
         provider: request.provider,
         background: request.background,
+        purpose: request.purpose,
+        reason: request.reason,
       });
     } catch {
       console.error("[neon-failover] open hook failed");

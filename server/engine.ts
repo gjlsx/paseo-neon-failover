@@ -8,6 +8,7 @@ import {
   outcomeText,
   parseResetTime,
   redactSecrets,
+  renderContinuePrompt,
   type CompiledRule,
   type LoadedRules,
 } from "./rules.js";
@@ -35,6 +36,7 @@ const SWITCH_TIMEOUT_MS = 20_000;
 const PENDING_WINDOW_MS = 90_000;
 const DEFAULT_LAUNCH_TIMEOUT_MS = 3_000;
 const DEFAULT_COOLDOWN_MINUTES = 300;
+const DEFAULT_MAX_RETRIES = 2;
 const TAIL_TURN: TimelineRefetchOptions = { direction: "tail", limit: 1, wholeTurns: true };
 
 export interface EngineDeps {
@@ -48,6 +50,7 @@ export interface EngineDeps {
 }
 
 export interface FailoverEngine {
+  init(): Promise<void>;
   assignRole(input: CreateRoleInput): Promise<Record<string, JsonValue> | undefined>;
   rememberLaunchSlot(input: OpenSlotInput): Promise<void>;
   handleTurn(input: TurnInput, agents: AgentClient): Promise<void>;
@@ -99,6 +102,8 @@ function newerTurn(snapshot: AgentSnapshotView | null, turnId: string | null): b
     && snapshot.activeTurn.turnId !== turnId;
 }
 
+type GuardResult = "ok" | "newer_turn" | "refresh_failed";
+
 /**
  * Route one architect turn: admit the session, extract outcome plus trailing warning
  * text, then either ignore, alert, reload, or switch slots and continue in place.
@@ -118,6 +123,9 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
   const launchSlotTimeoutMs = deps.launchSlotTimeoutMs ?? DEFAULT_LAUNCH_TIMEOUT_MS;
   let stopped = false;
   let alertedRulesMtime: number | null = null;
+  let bindSerial = 0;
+  let activeBindSerial = 0;
+  const agentBindSerial = new Map<string, number>();
 
   async function loadState(): Promise<FailoverState> {
     return readState(deps.statePath, logger);
@@ -150,7 +158,7 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
     try {
       await deps.notify.send({
         title: input.title,
-        body: redactSecrets(input.body).slice(0, 700),
+        body: redactSecrets(input.body).slice(0, 500),
         key: input.ruleId,
         agentId: input.agentId,
       });
@@ -180,18 +188,55 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
     state.slots[String(slot)] = { limitedAt: iso(nowMs), limitedUntil: until, reason };
   }
 
-  async function guardTurn(agents: AgentClient, agentId: string, turnId: string | null): Promise<boolean> {
+  function nextSerial(): number {
+    bindSerial += 1;
+    return bindSerial;
+  }
+
+  function markActiveSlot(): void {
+    activeBindSerial = nextSerial();
+  }
+
+  function markAgentSlot(agentId: string): void {
+    agentBindSerial.set(agentId, nextSerial());
+  }
+
+  async function guardTurn(agents: AgentClient, agentId: string, turnId: string | null): Promise<GuardResult> {
     try {
       const snapshot = await agents.refresh(agentId);
+      if (snapshot === null) {
+        logger.error(`refresh failed for ${agentId}`);
+        return "refresh_failed";
+      }
       if (newerTurn(snapshot, turnId)) {
         logger.info(`skip reload for ${agentId}: a newer turn is active`);
-        return false;
+        return "newer_turn";
       }
-      return true;
+      return "ok";
     } catch {
       logger.error(`refresh failed for ${agentId}`);
-      return false;
+      return "refresh_failed";
     }
+  }
+
+  async function alertUnconfirmed(input: {
+    state: FailoverState;
+    agentId: string;
+    rule: CompiledRule;
+    dedupSeconds: number;
+    target: number | null;
+  }): Promise<void> {
+    const body = input.target === null
+      ? "无法确认会话状态，已停止自动切号和重载。请在当前窗口查看后手动继续。"
+      : `已切换到槽位 ${input.target}，但无法确认会话状态。请在当前窗口手动回复继续。`;
+    await alert(input.state, {
+      agentId: input.agentId,
+      ruleId: input.rule.id,
+      title: input.rule.notificationTitle ?? "无法确认会话状态",
+      body,
+      sound: input.rule.sound,
+      dedupSeconds: input.dedupSeconds,
+    });
   }
 
   async function failover(input: {
@@ -204,7 +249,12 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
     dedupSeconds: number;
   }): Promise<void> {
     const { agents, agentId, turnId, rule, text, state, dedupSeconds } = input;
-    if (!(await guardTurn(agents, agentId, turnId))) return;
+    const before = await guardTurn(agents, agentId, turnId);
+    if (before === "newer_turn") return;
+    if (before === "refresh_failed") {
+      await alertUnconfirmed({ state, agentId, rule, dedupSeconds, target: null });
+      return;
+    }
     const nowMs = deps.clock.now();
     let slots: SlotList;
     try {
@@ -297,8 +347,14 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
       switched = true;
     }
     state.lastKnownActiveSlot = target;
+    markActiveSlot();
     await saveState(state);
-    if (!(await guardTurn(agents, agentId, turnId))) return;
+    const after = await guardTurn(agents, agentId, turnId);
+    if (after === "newer_turn") return;
+    if (after === "refresh_failed") {
+      await alertUnconfirmed({ state, agentId, rule, dedupSeconds, target });
+      return;
+    }
     try {
       await agents.reload(agentId);
     } catch {
@@ -316,10 +372,11 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
       return;
     }
     state.agentLaunchSlots[agentId] = target;
+    markAgentSlot(agentId);
     state.pendingSwitchVerify[agentId] = { targetSlot: target, switchedAt: iso(deps.clock.now()), fromTurnId: turnId };
     await saveState(state);
     try {
-      await agents.send(agentId, rule.continuePrompt ?? "continue", { activeTurnBehavior: "queue" });
+      await agents.send(agentId, renderContinuePrompt(rule.continuePrompt, target), { activeTurnBehavior: "queue" });
     } catch {
       logger.error(`send failed for ${agentId} on slot ${target}`);
       delete state.pendingSwitchVerify[agentId];
@@ -348,7 +405,8 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
     const { agents, agentId, rule, text, state, dedupSeconds } = input;
     const retryKey = `${agentId}:${rule.id}`;
     const used = state.ruleRetries[retryKey]?.count ?? 0;
-    if (rule.maxRetries !== undefined && used >= rule.maxRetries) {
+    const retryLimit = rule.maxRetries ?? DEFAULT_MAX_RETRIES;
+    if (used >= retryLimit) {
       await alert(state, {
         agentId,
         ruleId: rule.id,
@@ -359,12 +417,30 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
       });
       return;
     }
-    if (!(await guardTurn(agents, agentId, input.turnId))) return;
+    const guard = await guardTurn(agents, agentId, input.turnId);
+    if (guard === "newer_turn") return;
+    if (guard === "refresh_failed") {
+      await alertUnconfirmed({ state, agentId, rule, dedupSeconds, target: null });
+      return;
+    }
     state.ruleRetries[retryKey] = { count: used + 1, lastAt: iso(deps.clock.now()) };
     await saveState(state);
     try {
       await agents.reload(agentId);
-      await agents.send(agentId, rule.continuePrompt ?? "continue", { activeTurnBehavior: "queue" });
+      try {
+        const slots = await listSlots(deps.command, launchSlotTimeoutMs, deps.clock.now());
+        if (slots.activeAccountNumber !== null) {
+          state.agentLaunchSlots[agentId] = slots.activeAccountNumber;
+          state.lastKnownActiveSlot = slots.activeAccountNumber;
+          markAgentSlot(agentId);
+          markActiveSlot();
+          await saveState(state);
+        }
+      } catch {
+        logger.error("aswap list failed while refreshing launch slot");
+      }
+      const slot = state.agentLaunchSlots[agentId] ?? state.lastKnownActiveSlot;
+      await agents.send(agentId, renderContinuePrompt(rule.continuePrompt, slot), { activeTurnBehavior: "queue" });
     } catch {
       logger.error(`reload_continue failed for ${agentId}`);
       await alert(state, {
@@ -469,7 +545,50 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
     return { sourceKind, text };
   }
 
+  async function commitLaunchSlot(input: OpenSlotInput, captured: number | null, openedAt: number, openId: number): Promise<void> {
+    const state = await loadState();
+    const pendingAt = Date.parse(state.pendingSwitchVerify[input.agentId]?.switchedAt ?? "");
+    const newerAgent = (agentBindSerial.get(input.agentId) ?? 0) > openId
+      || (Number.isFinite(pendingAt) && pendingAt > openedAt);
+    const newerActive = activeBindSerial > openId;
+    let changed = false;
+    if (!newerAgent && captured !== null) {
+      const existing = state.agentLaunchSlots[input.agentId];
+      if (existing === undefined || input.purpose === "interactive") {
+        if (existing !== captured) {
+          state.agentLaunchSlots[input.agentId] = captured;
+          changed = true;
+        }
+        agentBindSerial.set(input.agentId, openId);
+      }
+    } else if (!newerAgent && captured === null && state.agentLaunchSlots[input.agentId] === undefined) {
+      const fallback = newerActive ? null : state.lastKnownActiveSlot;
+      if (fallback !== null) {
+        state.agentLaunchSlots[input.agentId] = fallback;
+        agentBindSerial.set(input.agentId, openId);
+        changed = true;
+      }
+    }
+    if (!newerActive && !newerAgent && captured !== null) {
+      if (state.lastKnownActiveSlot !== captured) {
+        state.lastKnownActiveSlot = captured;
+        changed = true;
+      }
+      if (openId > activeBindSerial) activeBindSerial = openId;
+    }
+    if (changed) await saveState(state);
+  }
+
   return {
+    async init(): Promise<void> {
+      if (stopped) return;
+      try {
+        await rules.load();
+      } catch {
+        logger.error("rules init failed");
+      }
+    },
+
     async assignRole(input: CreateRoleInput): Promise<Record<string, JsonValue> | undefined> {
       if (stopped) return undefined;
       return mutex.run(async () => {
@@ -481,31 +600,23 @@ export function createFailoverEngine(deps: EngineDeps): FailoverEngine {
     },
 
     async rememberLaunchSlot(input: OpenSlotInput): Promise<void> {
-      if (stopped || input.provider !== "antigravity" || input.background) return;
-      const work = mutex.run(async () => {
-        const state = await loadState();
-        const nowMs = deps.clock.now();
-        let active: number | null = null;
-        try {
-          const slots = await listSlots(deps.command, launchSlotTimeoutMs, nowMs);
-          active = slots.activeAccountNumber;
-        } catch {
+      if (stopped || input.provider !== "antigravity" || input.background || input.purpose === "history") return;
+      const openedAt = deps.clock.now();
+      const openId = nextSerial();
+      const captured = listSlots(deps.command, launchSlotTimeoutMs, openedAt)
+        .then((slots) => slots.activeAccountNumber)
+        .catch(() => {
           logger.error("aswap list failed while recording launch slot");
-          active = state.lastKnownActiveSlot;
-        }
-        if (active === null) return;
-        state.lastKnownActiveSlot = active;
-        if (state.agentLaunchSlots[input.agentId] === undefined) state.agentLaunchSlots[input.agentId] = active;
-        await saveState(state);
+          return null;
+        });
+      const work = captured.then((active) => mutex.run(() => commitLaunchSlot(input, active, openedAt, openId)));
+      const guarded = work.catch(() => {
+        logger.error("launch slot record failed");
       });
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, launchSlotTimeoutMs);
-        work.then(() => {
+        guarded.then(() => {
           clearTimeout(timer);
-          resolve();
-        }, () => {
-          clearTimeout(timer);
-          logger.error("launch slot record failed");
           resolve();
         });
       });

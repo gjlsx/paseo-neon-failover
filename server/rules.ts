@@ -12,13 +12,21 @@ const ACTIONS = [
 const IDENTITY_HEAD_CHARS = 240;
 const MAX_RULES = 100;
 const MAX_PATTERN_LENGTH = 1000;
+const SECRET_KEY = "access_token|refresh_token|id_token|api_key|apikey|password|secret|authorization|token|credential|credentials";
+
+export const DEFAULT_CONTINUE_PROMPT = "已自动切换至备用账号（槽位 {{slot}}）并原地重载会话，请先核对当前上下文与工作树状态，勿重复派工或重复提交，然后继续完成未尽步骤。";
+
+export function renderContinuePrompt(prompt: string | undefined, slot: number | null): string {
+  const text = prompt && prompt.trim() ? prompt : DEFAULT_CONTINUE_PROMPT;
+  return text.replaceAll("{{slot}}", slot === null ? "" : String(slot));
+}
 
 export function builtinRules(): RulesDocument {
   return {
     version: 1,
     alertDedupSeconds: 60,
     architectModel: "gemini-4-neon",
-    includeIdentityPatterns: ["你是「架构师 · Neon」", "架构师 · Neon"],
+    includeIdentityPatterns: ["你是「架构师 · Neon」"],
     excludeIdentityPatterns: [
       "你是「检查员 · Neon」",
       "你是小青",
@@ -50,7 +58,7 @@ export function builtinRules(): RulesDocument {
         },
         action: "failover_aswap_reload_continue",
         cooldownMinutes: 300,
-        continuePrompt: "continue",
+        continuePrompt: DEFAULT_CONTINUE_PROMPT,
         notificationTitle: "架构师账号限额",
         notificationBody: "备用槽位都在冷却，或切号后无法在当前窗口续跑。",
       },
@@ -303,18 +311,33 @@ function isWarningLine(line: string): boolean {
   return line.trim().startsWith(WARNING_MARK);
 }
 
-/** Keep a message that is only warning lines, or a trailing block of warning lines. */
+function lastParagraph(text: string): string {
+  const parts = text.replace(/\r\n/g, "\n").split(/\n\s*\n/);
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    const part = parts[index]?.trim() ?? "";
+    if (part) return part;
+  }
+  return "";
+}
+
+/**
+ * Keep a warning that opens the message or the last paragraph, including wrapped
+ * lines, or a trailing run of warning lines. A ⚠ cited in the middle of a normal reply stays out.
+ */
 export function extractWarningBlocks(text: string): string[] {
-  if (!text.trim()) return [];
-  const lines = text.split(/\r?\n/);
-  const nonEmpty = lines.map((line) => line.trim()).filter((line) => line.length > 0);
-  if (nonEmpty.length > 0 && nonEmpty.every((line) => line.startsWith(WARNING_MARK))) return nonEmpty;
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith(WARNING_MARK)) return [trimmed];
+  const last = lastParagraph(trimmed);
+  if (!last) return [];
+  if (last.startsWith(WARNING_MARK)) return [last];
   const trailing: string[] = [];
+  const lines = last.split("\n");
   for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const trimmed = lines[index]?.trim() ?? "";
-    if (!trimmed) continue;
-    if (!isWarningLine(trimmed)) break;
-    trailing.push(trimmed);
+    const line = lines[index]?.trim() ?? "";
+    if (!line) continue;
+    if (!isWarningLine(line)) break;
+    trailing.push(line);
   }
   return trailing.reverse();
 }
@@ -374,14 +397,22 @@ export function classifyIdentity(
   if (input.provider !== "antigravity") return null;
   if (typeof input.systemPrompt !== "string" || input.systemPrompt.trim() === "") return null;
   const head = identityHead(input.systemPrompt);
-  if (doc.includeIdentityPatterns.some((pattern) => head.includes(pattern))) return "architect";
   if (doc.excludeIdentityPatterns.some((pattern) => head.includes(pattern))) return "excluded";
+  if (doc.includeIdentityPatterns.some((pattern) => head.includes(pattern))) return "architect";
   return null;
 }
 
 export function redactSecrets(text: string): string {
+  const quotedKey = new RegExp(`(["'])(${SECRET_KEY})\\1\\s*:\\s*(["'])(?:\\\\.|(?!\\3)[^\\\\])*\\3`, "gi");
+  const bareKey = new RegExp(`\\b(${SECRET_KEY})\\b\\s*[:=]\\s*(?:"[^"]*"|'[^']*'|\\S+)`, "gi");
   return text
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
-    .replace(/\b(token|access_token|refresh_token|id_token|secret|password)\b\s*[:=]\s*\S+/gi, "$1=[redacted]")
-    .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted-token]");
+    .replace(/\b((?:authorization\s*:\s*)?bearer)\s+\S+/gi, "$1 [redacted]")
+    .replace(quotedKey, (_match, quote: string, key: string, valueQuote: string) => (
+      `${quote}${key}${quote}: ${valueQuote}[redacted]${valueQuote}`
+    ))
+    .replace(bareKey, "$1=[redacted]")
+    .replace(/\bya29\.[A-Za-z0-9._-]+/g, "[redacted-token]")
+    .replace(/\bsk-[A-Za-z0-9_-]{8,}/g, "[redacted-token]")
+    .replace(/\bAIza[0-9A-Za-z_-]{10,}/g, "[redacted-token]");
 }

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { parseSlotList } from "../server/adapters.js";
 import { createFailoverEngine, type FailoverEngine } from "../server/engine.js";
-import { builtinRules, extractWarningBlocks, parseResetTime, redactSecrets } from "../server/rules.js";
+import { builtinRules, extractWarningBlocks, parseResetTime, redactSecrets, renderContinuePrompt } from "../server/rules.js";
 import type {
   AgentClient,
   AgentSnapshotView,
@@ -30,6 +30,7 @@ interface AccountFixture {
   quarantined?: boolean;
   email?: string;
   resetsAt?: string | null;
+  usage?: Record<string, { resetsAt?: string; usedPct?: number; remainingPct?: number }> | null;
 }
 
 interface World {
@@ -39,6 +40,7 @@ interface World {
   failList: boolean;
   failSwitch: boolean;
   holdList: Promise<void> | null;
+  holdSwitch: Promise<void> | null;
 }
 
 interface Harness {
@@ -60,6 +62,9 @@ interface Harness {
     queue: AgentSnapshotView[] | null;
     failReload: boolean;
     failSend: boolean;
+    throwOnRefresh: Set<number>;
+    nullOnRefresh: Set<number>;
+    onReload: (() => void) | null;
   };
   now: number;
   client: AgentClient;
@@ -106,7 +111,11 @@ function listJson(world: World): string {
       email: account.email ?? (account.number === world.active ? SECRET_EMAIL : BACKUP_EMAIL),
       disabled: account.disabled ?? false,
       quarantined: account.quarantined ?? false,
-      usage: account.resetsAt === undefined ? null : { "gemini-5h": { usedPct: 99, resetsAt: account.resetsAt } },
+      usage: account.usage !== undefined
+        ? account.usage
+        : account.resetsAt === undefined
+          ? null
+          : { "gemini-5h": { usedPct: 100, resetsAt: account.resetsAt } },
     })),
   });
 }
@@ -140,6 +149,7 @@ async function makeHarness(options: { launchSlotTimeoutMs?: number; notify?: () 
     failList: false,
     failSwitch: false,
     holdList: null,
+    holdSwitch: null,
   };
   const agents: Harness["agents"] = {
     refreshCalls: 0,
@@ -151,6 +161,9 @@ async function makeHarness(options: { launchSlotTimeoutMs?: number; notify?: () 
     queue: null,
     failReload: false,
     failSend: false,
+    throwOnRefresh: new Set<number>(),
+    nullOnRefresh: new Set<number>(),
+    onReload: null,
   };
   const clock = { now: T0 };
   const engine = createFailoverEngine({
@@ -179,6 +192,7 @@ async function makeHarness(options: { launchSlotTimeoutMs?: number; notify?: () 
           return { stdout: listJson(world), stderr: "" };
         }
         if (args[0] === "switch") {
+          if (world.holdSwitch) await world.holdSwitch;
           if (world.failSwitch) throw new Error(`switch failed ${SECRET_EMAIL} ${SECRET_TOKEN}`);
           const slot = Number(args[1]);
           world.active = slot;
@@ -192,11 +206,14 @@ async function makeHarness(options: { launchSlotTimeoutMs?: number; notify?: () 
   const client: AgentClient = {
     async refresh() {
       agents.refreshCalls += 1;
+      if (agents.throwOnRefresh.has(agents.refreshCalls)) throw new Error("refresh failed");
+      if (agents.nullOnRefresh.has(agents.refreshCalls)) return null;
       if (agents.queue && agents.queue.length > 0) return agents.queue.shift() ?? null;
       return agents.snapshot;
     },
     async reload() {
       agents.reloadCalls += 1;
+      agents.onReload?.();
       if (agents.failReload) throw new Error("reload failed");
     },
     async send(id, text, sendOptions) {
@@ -293,15 +310,38 @@ describe("warning extraction and reset parsing", () => {
       ["⚠ RESOURCE_EXHAUSTED: hit your usage limit."],
     );
     assert.deepEqual(extractWarningBlocks("正文提到 ⚠ usage limit，但不是告警行。\n正常结束。"), []);
-    assert.deepEqual(extractWarningBlocks("⚠ usage limit\n随后又写了正常结论。"), []);
+    assert.deepEqual(
+      extractWarningBlocks("⚠ FAILED_PRECONDITION (code 400):\nUser location is not supported for the API use."),
+      ["⚠ FAILED_PRECONDITION (code 400):\nUser location is not supported for the API use."],
+    );
+    assert.deepEqual(
+      extractWarningBlocks("⚠ RESOURCE_EXHAUSTED: usage limit reached.\nResets in 1h"),
+      ["⚠ RESOURCE_EXHAUSTED: usage limit reached.\nResets in 1h"],
+    );
+    assert.deepEqual(
+      extractWarningBlocks("结论如下。\n\n⚠ RESOURCE_EXHAUSTED: usage limit reached.\nResets in 1h"),
+      ["⚠ RESOURCE_EXHAUSTED: usage limit reached.\nResets in 1h"],
+    );
+    assert.deepEqual(extractWarningBlocks("正文中间段落引用 ⚠ usage limit。\n\n正常回复，本轮已经完成。"), []);
   });
 
   test("parses Resets in durations and redacts secrets", () => {
     assert.equal(parseResetTime("Resets in 1h30m", T0), new Date(T0 + 90 * 60_000).toISOString());
     assert.equal(parseResetTime("Resets in 4h42m2s", T0), new Date(T0 + ((4 * 3600) + (42 * 60) + 2) * 1000).toISOString());
     assert.equal(parseResetTime("no reset here", T0), null);
-    const redacted = redactSecrets(`fail ${SECRET_EMAIL} token=${SECRET_TOKEN}`);
+    const redacted = redactSecrets(`fail ${SECRET_EMAIL} token=${SECRET_TOKEN} sk-SECRETKEYVALUE api AIzaSySECRETKEYVALUE`);
     assertNoSecrets(redacted);
+    assert.equal(redacted.includes("sk-SECRETKEYVALUE"), false);
+    assert.equal(redacted.includes("AIzaSySECRETKEYVALUE"), false);
+    const quoted = redactSecrets('{"api_key":"DUMMY_KEY","password":"DUMMY_PW"} token: DUMMY_KV');
+    assert.equal(quoted.includes("DUMMY_KEY"), false);
+    assert.equal(quoted.includes("DUMMY_PW"), false);
+    assert.equal(quoted.includes("DUMMY_KV"), false);
+    assert.match(renderContinuePrompt(undefined, 2), /槽位 2/);
+    assert.match(renderContinuePrompt(undefined, 2), /勿重复派工/);
+    assert.equal(renderContinuePrompt("去槽位 {{slot}} 继续", 1), "去槽位 1 继续");
+    assert.match(builtinRules().rules[0]?.continuePrompt ?? "", /\{\{slot\}\}/);
+    assert.deepEqual(builtinRules().includeIdentityPatterns, ["你是「架构师 · Neon」"]);
   });
 });
 
@@ -426,7 +466,7 @@ describe("dual channel warnings", () => {
     }, {
       turnId: "turn-1",
       itemType: "assistant_message",
-      text: "⚠ usage limit\n随后又写了正常结论。",
+      text: "正文中间段落引用 ⚠ usage limit。\n\n正常回复，本轮已经完成。",
     }];
     await harness.engine.handleTurn(turn(architect(), { kind: "completed" }), harness.client);
     assert.equal(aswapCalls(harness).length, 0);
@@ -444,7 +484,8 @@ describe("dual channel warnings", () => {
     await harness.engine.handleTurn(turn(architect(), { kind: "completed" }), harness.client);
     assert.deepEqual(aswapCalls(harness, "switch")[0]?.args, ["switch", "1", "--json", "--no-verify"]);
     assert.equal(beeps(harness).length, 0);
-    assert.equal(harness.agents.sends[0]?.text, "continue");
+    assert.match(harness.agents.sends[0]?.text ?? "", /勿重复派工/);
+    assert.match(harness.agents.sends[0]?.text ?? "", /槽位 1/);
     assert.equal(harness.agents.sends[0]?.activeTurnBehavior, "queue");
   });
 });
@@ -551,8 +592,9 @@ describe("rules engine", () => {
     await harness.engine.handleTurn(turn(architect(), blip, "turn-2"), harness.client);
     assert.equal(harness.agents.reloadCalls, 2);
     assert.equal(harness.agents.sends.length, 2);
+    assert.equal(harness.agents.sends[0]?.text, "continue");
     assert.equal(beeps(harness).length, 0);
-    assert.equal(aswapCalls(harness).length, 0);
+    assert.equal(aswapCalls(harness, "switch").length, 0);
     await harness.engine.handleTurn(turn(architect(), blip, "turn-3"), harness.client);
     assert.equal(harness.agents.reloadCalls, 2);
     assert.equal(harness.notes.at(-1)?.title, "重试已用尽");
@@ -574,7 +616,10 @@ describe("quota failover", () => {
     assert.deepEqual(aswapCalls(harness, "switch")[0]?.args, ["switch", "1", "--json", "--no-verify"]);
     assert.equal(aswapCalls(harness, "switch")[0]?.timeoutMs, 20_000);
     assert.equal(harness.agents.reloadCalls, 1);
-    assert.deepEqual(harness.agents.sends[0], { id: "agent-1", text: "continue", activeTurnBehavior: "queue" });
+    assert.equal(harness.agents.sends[0]?.id, "agent-1");
+    assert.equal(harness.agents.sends[0]?.activeTurnBehavior, "queue");
+    assert.match(harness.agents.sends[0]?.text ?? "", /勿重复派工/);
+    assert.match(harness.agents.sends[0]?.text ?? "", /槽位 1/);
     assert.equal(beeps(harness).length, 0);
     const state = await readState(harness);
     assert.equal(state.agentLaunchSlots["agent-1"], 1);
@@ -787,6 +832,7 @@ describe("privacy and suppressed notifications", () => {
       failList: false,
       failSwitch: false,
       holdList: null,
+      holdSwitch: null,
     }), T0);
     assert.equal(JSON.stringify(parsed).includes(SECRET_EMAIL), false);
     assert.equal(JSON.stringify(parsed).includes("token"), false);
@@ -876,6 +922,365 @@ describe("launch slot recording", () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     assert.equal(recorded, true);
+  });
+});
+
+describe("r1 regressions", () => {
+  test("redacts bearer headers and json secrets from notes, logs, and state", async () => {
+    const harness = await openHarness();
+    const message = 'Authorization: Bearer DUMMY_AUTH {"access_token":"DUMMY_ACCESS","refresh_token":"DUMMY_REFRESH","id_token":"DUMMY_ID","token":"DUMMY_TOKEN","secret":"DUMMY_SECRET"}';
+    await harness.engine.handleTurn(turn(architect(), { kind: "failed", error: { message } }), harness.client);
+    const stateText = await readFile(harness.statePath, "utf8");
+    const blob = dumped(harness, stateText);
+    for (const secret of ["DUMMY_AUTH", "DUMMY_ACCESS", "DUMMY_REFRESH", "DUMMY_ID", "DUMMY_TOKEN", "DUMMY_SECRET"]) {
+      assert.equal(blob.includes(secret), false, secret);
+    }
+    assert.equal(harness.notes.length, 1);
+    assertBeep(beeps(harness)[0]);
+    assert.equal(aswapCalls(harness, "switch").length, 0);
+  });
+
+  test("excludes inspector and xiaoqing prompts that mention the architect", async () => {
+    const harness = await openHarness();
+    const inspector = await harness.engine.assignRole({
+      provider: "antigravity",
+      systemPrompt: "你是「检查员 · Neon」，只做只读复核，向架构师 · Neon 回报。",
+    });
+    const xiaoqing = await harness.engine.assignRole({
+      provider: "antigravity",
+      systemPrompt: "你是小青，负责执行。完成后交由「架构师 · Neon」验收。",
+    });
+    const kept = await harness.engine.assignRole({
+      provider: "antigravity",
+      systemPrompt: architectPrompt,
+    });
+    assert.equal(inspector?.neonFailoverRole, "excluded");
+    assert.equal(xiaoqing?.neonFailoverRole, "excluded");
+    assert.equal(kept?.neonFailoverRole, "architect");
+    await harness.engine.handleTurn(turn(architect("inspector", inspector ?? {}), quotaFailed(), "turn-i"), harness.client);
+    await harness.engine.handleTurn(turn(architect("xiaoqing", xiaoqing ?? {}), quotaFailed(), "turn-q"), harness.client);
+    assert.equal(aswapCalls(harness).length, 0);
+    assert.equal(harness.agents.reloadCalls, 0);
+    assert.equal(harness.agents.sends.length, 0);
+    assert.equal(beeps(harness).length, 0);
+  });
+
+  test("multiline warnings alert or switch, and a middle citation does not", async () => {
+    const location = await openHarness();
+    location.agents.timeline = [{
+      turnId: "turn-1",
+      itemType: "assistant_message",
+      text: "⚠ FAILED_PRECONDITION (code 400):\nUser location is not supported for the API use.",
+    }];
+    await location.engine.handleTurn(turn(architect(), { kind: "completed" }), location.client);
+    assert.equal(aswapCalls(location).length, 0);
+    assert.equal(location.notes[0]?.title, "架构师地区限制");
+    assertBeep(beeps(location)[0]);
+
+    const quota = await openHarness();
+    quota.agents.timeline = [{
+      turnId: "turn-1",
+      itemType: "assistant_message",
+      text: "⚠ RESOURCE_EXHAUSTED: usage limit reached.\nResets in 1h",
+    }];
+    await quota.engine.handleTurn(turn(architect(), { kind: "completed" }), quota.client);
+    assert.equal(aswapCalls(quota, "switch").length, 1);
+    assert.equal(beeps(quota).length, 0);
+    assert.equal((await readState(quota)).slots["2"]?.limitedUntil, "2026-12-20T01:00:00.000Z");
+
+    const cited = await openHarness();
+    cited.agents.timeline = [{
+      turnId: "turn-1",
+      itemType: "assistant_message",
+      text: "正文中间段落引用 ⚠ usage limit。\n\n正常回复，本轮已经完成。",
+    }];
+    await cited.engine.handleTurn(turn(architect(), { kind: "completed" }), cited.client);
+    assert.equal(aswapCalls(cited).length, 0);
+    assert.equal(cited.notes.length, 0);
+    assert.equal(beeps(cited).length, 0);
+  });
+
+  test("refresh null or errors alert and do not reload", async () => {
+    const missing = await openHarness();
+    missing.agents.nullOnRefresh.add(1);
+    await missing.engine.handleTurn(turn(architect(), quotaFailed()), missing.client);
+    assert.equal(aswapCalls(missing).length, 0);
+    assert.equal(missing.agents.reloadCalls, 0);
+    assert.match(missing.notes[0]?.body ?? "", /无法确认会话状态/);
+    assert.equal((missing.notes[0]?.body ?? "").includes("已切换"), false);
+    assertBeep(beeps(missing)[0]);
+
+    const before = await openHarness();
+    before.agents.throwOnRefresh.add(1);
+    await before.engine.handleTurn(turn(architect(), quotaFailed()), before.client);
+    assert.equal(aswapCalls(before).length, 0);
+    assert.equal(before.agents.reloadCalls, 0);
+    assert.match(before.notes[0]?.body ?? "", /无法确认会话状态/);
+    assertBeep(beeps(before)[0]);
+
+    const after = await openHarness();
+    after.agents.throwOnRefresh.add(2);
+    await after.engine.handleTurn(turn(architect(), quotaFailed()), after.client);
+    assert.equal(aswapCalls(after, "switch").length, 1);
+    assert.equal(after.agents.reloadCalls, 0);
+    assert.equal(after.agents.sends.length, 0);
+    assert.match(after.notes[0]?.body ?? "", /已切换到槽位 1/);
+    assert.match(after.notes[0]?.body ?? "", /无法确认会话状态/);
+    assert.match(after.notes[0]?.body ?? "", /手动回复继续/);
+    assertBeep(beeps(after)[0]);
+  });
+
+  test("omitted maxRetries stops on the third reload_continue", async () => {
+    const harness = await openHarness();
+    await writeFile(harness.rulesPath, JSON.stringify({
+      version: 1,
+      alertDedupSeconds: 60,
+      rules: [{
+        id: "retry_net",
+        enabled: true,
+        description: "网络抖动原地重试",
+        match: { sourceKinds: ["failed"], anyPatterns: ["NET_BLIP"], caseInsensitive: true },
+        action: "reload_continue",
+        continuePrompt: "continue",
+        notificationTitle: "重试已用尽",
+        notificationBody: "原地重试达到上限。",
+      }],
+    }, null, 2));
+    const blip: TurnOutcome = { kind: "failed", error: { message: "NET_BLIP" } };
+    await harness.engine.handleTurn(turn(architect(), blip, "turn-1"), harness.client);
+    await harness.engine.handleTurn(turn(architect(), blip, "turn-2"), harness.client);
+    assert.equal(harness.agents.reloadCalls, 2);
+    assert.equal(harness.agents.sends.length, 2);
+    assert.equal(beeps(harness).length, 0);
+    await harness.engine.handleTurn(turn(architect(), blip, "turn-3"), harness.client);
+    assert.equal(harness.agents.reloadCalls, 2);
+    assert.equal(harness.notes.at(-1)?.title, "重试已用尽");
+    assertBeep(beeps(harness)[0]);
+
+    const none = await openHarness();
+    await writeFile(none.rulesPath, JSON.stringify({
+      version: 1,
+      alertDedupSeconds: 60,
+      rules: [{
+        id: "retry_none",
+        enabled: true,
+        description: "不重试",
+        match: { sourceKinds: ["failed"], anyPatterns: ["NET_BLIP"], caseInsensitive: true },
+        action: "reload_continue",
+        maxRetries: 0,
+        notificationTitle: "直接告警",
+        notificationBody: "配置为不重试。",
+      }],
+    }, null, 2));
+    await none.engine.handleTurn(turn(architect(), blip, "turn-1"), none.client);
+    assert.equal(none.agents.reloadCalls, 0);
+    assert.equal(none.agents.sends.length, 0);
+    assert.equal(none.notes[0]?.title, "直接告警");
+    assertBeep(beeps(none)[0]);
+  });
+
+  test("cools the exhausted 5h window instead of the weekly reset", async () => {
+    const far = parseSlotList(JSON.stringify({
+      activeAccountNumber: 1,
+      accounts: [{ number: 1, usage: { weekly: { resetsAt: "2026-12-26T00:00:00.000Z" } } }],
+    }), T0);
+    assert.equal(far.accounts[0]?.usageResetsAt, null);
+    const soon = parseSlotList(JSON.stringify({
+      activeAccountNumber: 1,
+      accounts: [{ number: 1, usage: { "5h": { resetsAt: "2026-12-20T04:00:00.000Z" } } }],
+    }), T0);
+    assert.equal(soon.accounts[0]?.usageResetsAt, "2026-12-20T04:00:00.000Z");
+
+    const harness = await openHarness();
+    harness.world.accounts = [
+      { number: 1 },
+      {
+        number: 2,
+        usage: {
+          "5h": { remainingPct: 0, resetsAt: "2026-12-20T04:00:00.000Z" },
+          weekly: { remainingPct: 50, resetsAt: "2026-12-26T00:00:00.000Z" },
+        },
+      },
+    ];
+    await harness.engine.handleTurn(turn(
+      architect(),
+      { kind: "failed", error: { message: "usage limit reached" } },
+    ), harness.client);
+    assert.equal((await readState(harness)).slots["2"]?.limitedUntil, "2026-12-20T04:00:00.000Z");
+  });
+
+  test("init writes rules, and notification bodies stop at 500 characters", async () => {
+    const harness = await openHarness();
+    await harness.engine.init();
+    const doc = await readRules(harness);
+    assert.deepEqual(doc.rules.map((rule) => rule.id), builtinRules().rules.map((rule) => rule.id));
+    await writeFile(harness.rulesPath, JSON.stringify({
+      version: 1,
+      rules: [{
+        id: "long_alert",
+        enabled: true,
+        description: "长通知",
+        match: { sourceKinds: ["failed"], anyPatterns: ["LONG_BODY"] },
+        action: "alert_user",
+        notificationTitle: "长通知",
+        notificationBody: "长".repeat(800),
+      }],
+    }, null, 2));
+    await utimes(harness.rulesPath, new Date(Date.now() + 2000), new Date(Date.now() + 2000));
+    await harness.engine.handleTurn(turn(architect(), { kind: "failed", error: { message: "LONG_BODY" } }), harness.client);
+    assert.equal(harness.notes[0]?.body.length, 500);
+  });
+
+  test("samples a concurrent open outside the switch lock", async () => {
+    const harness = await openHarness({ launchSlotTimeoutMs: 200 });
+    let releaseSwitch: () => void = () => {};
+    harness.world.holdSwitch = new Promise<void>((resolve) => { releaseSwitch = resolve; });
+    const turnA = harness.engine.handleTurn(turn(architect("agent-a"), quotaFailed(), "turn-a"), harness.client);
+    try {
+      const started = Date.now();
+      while (aswapCalls(harness, "switch").length === 0) {
+        if (Date.now() - started > 1000) throw new Error("switch did not start");
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      const openB = harness.engine.rememberLaunchSlot({
+        agentId: "agent-b",
+        provider: "antigravity",
+        background: false,
+        purpose: "interactive",
+        reason: "create",
+      });
+      const raced = await Promise.race([
+        openB.then(() => "done" as const),
+        new Promise<"slow">((resolve) => setTimeout(() => resolve("slow"), 1000)),
+      ]);
+      assert.equal(raced, "done");
+    } finally {
+      releaseSwitch();
+    }
+    await turnA;
+    let slotB: number | undefined;
+    const waited = Date.now();
+    while (Date.now() - waited < 1000) {
+      slotB = (await readState(harness)).agentLaunchSlots["agent-b"];
+      if (slotB === 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const afterOpen = await readState(harness);
+    assert.equal(afterOpen.agentLaunchSlots["agent-a"], 1);
+    assert.equal(afterOpen.agentLaunchSlots["agent-b"], 2);
+    assert.equal(afterOpen.lastKnownActiveSlot, 1);
+    assert.equal(afterOpen.slots["1"], undefined);
+
+    await harness.engine.handleTurn(turn(architect("agent-b"), quotaFailed(), "turn-b"), harness.client);
+    assert.equal(aswapCalls(harness, "switch").length, 1);
+    const state = await readState(harness);
+    assert.equal(state.slots["1"], undefined);
+    assert.ok(state.slots["2"]);
+    assert.equal(harness.agents.sends.length, 2);
+    assert.equal(beeps(harness).length, 0);
+  });
+
+  test("ignores history opens and keeps a slot newer than the sample", async () => {
+    const harness = await openHarness();
+    await harness.engine.rememberLaunchSlot({
+      agentId: "agent-1",
+      provider: "antigravity",
+      background: false,
+      purpose: "interactive",
+      reason: "create",
+    });
+    assert.equal((await readState(harness)).agentLaunchSlots["agent-1"], 2);
+    const lists = aswapCalls(harness, "list").length;
+    harness.world.active = 1;
+    await harness.engine.rememberLaunchSlot({
+      agentId: "agent-1",
+      provider: "antigravity",
+      background: false,
+      purpose: "history",
+      reason: "resume",
+    });
+    assert.equal(aswapCalls(harness, "list").length, lists);
+    assert.equal((await readState(harness)).agentLaunchSlots["agent-1"], 2);
+    await harness.engine.rememberLaunchSlot({
+      agentId: "agent-1",
+      provider: "antigravity",
+      background: false,
+      purpose: "interactive",
+      reason: "resume",
+    });
+    assert.equal((await readState(harness)).agentLaunchSlots["agent-1"], 1);
+
+    await writeFile(harness.statePath, JSON.stringify({
+      ...emptyLike(),
+      lastKnownActiveSlot: 1,
+      agentLaunchSlots: { "agent-1": 1 },
+      pendingSwitchVerify: {
+        "agent-1": { targetSlot: 1, switchedAt: "2026-12-20T00:02:00.000Z", fromTurnId: "turn-x" },
+      },
+    }, null, 2));
+    harness.world.active = 2;
+    await harness.engine.rememberLaunchSlot({
+      agentId: "agent-1",
+      provider: "antigravity",
+      background: false,
+      purpose: "interactive",
+      reason: "resume",
+    });
+    const state = await readState(harness);
+    assert.equal(state.agentLaunchSlots["agent-1"], 1);
+    assert.equal(state.lastKnownActiveSlot, 1);
+  });
+
+  test("reload_continue stores the slot active after reload", async () => {
+    const harness = await openHarness();
+    await writeFile(harness.rulesPath, JSON.stringify({
+      version: 1,
+      alertDedupSeconds: 60,
+      rules: [
+        {
+          id: "retry_net",
+          enabled: true,
+          description: "网络抖动原地重试",
+          match: { sourceKinds: ["failed"], anyPatterns: ["NET_BLIP"], caseInsensitive: true },
+          action: "reload_continue",
+          maxRetries: 2,
+          continuePrompt: "continue",
+        },
+        {
+          id: "quota_limit_failover",
+          enabled: true,
+          description: "限额",
+          match: { sourceKinds: ["failed"], anyPatterns: ["usage limit"], caseInsensitive: true },
+          action: "failover_aswap_reload_continue",
+          cooldownMinutes: 300,
+          continuePrompt: "槽位 {{slot}}",
+        },
+      ],
+    }, null, 2));
+    await writeFile(harness.statePath, JSON.stringify({
+      ...emptyLike(),
+      lastKnownActiveSlot: 2,
+      agentLaunchSlots: { "agent-1": 2 },
+    }, null, 2));
+    harness.agents.onReload = () => {
+      harness.world.active = 1;
+    };
+    await harness.engine.handleTurn(turn(architect(), { kind: "failed", error: { message: "NET_BLIP" } }, "turn-1"), harness.client);
+    const reloaded = await readState(harness);
+    assert.equal(reloaded.agentLaunchSlots["agent-1"], 1);
+    assert.equal(reloaded.lastKnownActiveSlot, 1);
+    assert.equal(harness.agents.sends[0]?.text, "continue");
+    harness.agents.onReload = null;
+    await harness.engine.handleTurn(turn(
+      architect(),
+      { kind: "failed", error: { message: "usage limit reached" } },
+      "turn-2",
+    ), harness.client);
+    assert.equal(aswapCalls(harness, "switch")[0]?.args[1], "2");
+    const state = await readState(harness);
+    assert.ok(state.slots["1"]);
+    assert.equal(state.slots["2"], undefined);
+    assert.equal(harness.agents.sends[1]?.text, "槽位 2");
   });
 });
 
