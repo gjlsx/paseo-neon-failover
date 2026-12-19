@@ -38,3 +38,11 @@
   - **Architect r3 re-review** (`docs/qa/t12200125.p001-r3-architect-rereview.md`): accepted BLOCK; r3 architect PASS superseded.
   - **C4**: `467bd0d8113fd19cda2c484e776b541e0c4d1c50` — structural recursive JSON redaction + fixed inline regex escaping; removed 4-line warning cap; added 3 r3 regression tests (45/45 pass). `docs/qa/t12200125.p001-r4-architect.md`: **PASS (architect side)**.
   - **Action**: Committing `D5` (QA archive + SPEC title v1.1) and dispatching fresh visible `大法师 · Astra` for r4 independent read-only verification.
+
+## r4 Archmage Result & r5 Dispatch (`C5 = 2a46246e4ff979e516efd09cbadeefe1c2f66cbb`)
+
+- `2026-12-20 06:05 +08:00`:
+  - **Archmage QA r4** (`大法师 · Astra`, `4eb30cce-a595-4dcf-a577-b83a7c158f1b`; `docs/qa/t12200125.p001-r4-archmage.md`): **BLOCK** — B1 (mixed text with error code/warning prefix bypasses structural redaction; escaped-quote suffix leak) and B4 (rule match still slices first 8000 chars). r3 samples and other regressions PASS.
+  - **Architect r4 re-review** (`docs/qa/t12200125.p001-r4-architect-rereview.md`): accepted BLOCK; r4 architect PASS superseded.
+  - **C5**: `2a46246e4ff979e516efd09cbadeefe1c2f66cbb` — embedded JSON container scanner + recursive redaction, escaped newline/quote handling, removed 8000-char match slice; added 2 r4 regression tests (47/47 pass). `docs/qa/t12200125.p001-r5-architect.md`: **PASS (architect side)**.
+  - **Action**: Committing `D6` (QA archive) and dispatching fresh visible `大法师 · Astra` for r5 independent read-only verification.
