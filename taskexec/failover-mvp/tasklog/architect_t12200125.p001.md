@@ -24,3 +24,9 @@
   - **Archmage QA** (`大法师 · Astra (smith)`, `01a28f86-f898-70a1-8e41-8e50546e2555`, `docs/qa/t12200125.p001-r2-archmage.md`): **BLOCK** — B2/B3+A3/B5/B6/A1/A2/A4 all PASS; 2 remaining edge-case blockers: B1 (Bearer regex eats closing quote in mixed/escaped JSON causing adjacent secret key leakage) and B4 (single-newline multiline trailing `⚠` block after normal text missed).
   - **Architect QA** (`docs/qa/t12200125.p001-r2-architect.md`): **BLOCK** — concurs with B1 & B4; also fold in `reload_continue` same-account default prompt wording.
   - **Action**: Committing `D3` and dispatching `程序猿 · Grok` (`2f916142-5aa8-45e7-b5df-aced2daf055d`) for surgical 2-item fix (`r2` → `C3`, actual rework round 2/3).
+
+## r3 Dispatch (`C3 = b2de9e63b4ecbcbfde2d59643bd9aeaecfe6e0a7`)
+
+- `2026-12-20 02:40 +08:00`:
+  - **Architect QA** (`docs/qa/t12200125.p001-r3-architect.md`): **PASS（架构师侧）** — B1（混合/格式化/转义 JSON 凭据脱敏顺序）与 B4（正文后单换行多行 `⚠` 告警块）均已修复，42/42 单测通过，`tsc --noEmit` 0 error。
+  - **Action**: Committing `C3` and dispatching fresh visible `大法师 · Astra (smith)` for r3 independent read-only verification.
