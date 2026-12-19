@@ -17,3 +17,10 @@
   - **Architect QA** (`docs/qa/t12200125.p001-r1-architect.md`): **BLOCK** — A1 (`continuePrompt` bare `"continue"`), A2 (`latestUsageReset` picks max weekly reset instead of 5h/exhausted window), A3 (`agent.open.before` ignores `purpose` & stale slot on reopen), A4 (500-char body cap + startup rules seed).
   - **Archmage QA** (`大法师 · Astra (smith)`, `01a28f6d-174d-7489-ae8b-9b1943aacc2a`, `docs/qa/t12200125.p001-r1-archmage.md`): **BLOCK** — B1 (P0 credential redaction misses Bearer/JSON tokens), B2 (P1 exclude/include precedence misclassifies Inspector/Xiaoqing), B3 (P1 concurrent open misattributes launch slot + `reload_continue` stale slot), B4 (P1 multiline `⚠` block missed), B5 (P1 `refresh()` null/throw blind switch or silent exit), B6 (P1 unbounded `reload_continue` when `maxRetries` omitted).
   - **Action**: Updated `SPEC.md` to v1.1 for exclude-first identity precedence, multiline `⚠` extraction, 3-state `guardTurn`, and default `maxRetries: 2`. Committing `D2` and dispatching visible `程序猿 · Grok` for targeted fix (`r1` → `C2`, first actual rework round = 1/3).
+
+## r2 Dual-Track QA (`C2 = da24faf6d1fca1515b70f7cd5ef4d59591b9c68e`)
+
+- `2026-12-20 02:25 +08:00`:
+  - **Archmage QA** (`大法师 · Astra (smith)`, `01a28f86-f898-70a1-8e41-8e50546e2555`, `docs/qa/t12200125.p001-r2-archmage.md`): **BLOCK** — B2/B3+A3/B5/B6/A1/A2/A4 all PASS; 2 remaining edge-case blockers: B1 (Bearer regex eats closing quote in mixed/escaped JSON causing adjacent secret key leakage) and B4 (single-newline multiline trailing `⚠` block after normal text missed).
+  - **Architect QA** (`docs/qa/t12200125.p001-r2-architect.md`): **BLOCK** — concurs with B1 & B4; also fold in `reload_continue` same-account default prompt wording.
+  - **Action**: Committing `D3` and dispatching `程序猿 · Grok` (`2f916142-5aa8-45e7-b5df-aced2daf055d`) for surgical 2-item fix (`r2` → `C3`, actual rework round 2/3).
